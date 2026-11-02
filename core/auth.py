@@ -297,28 +297,31 @@ def _show_missing_configuration(logo_path: str | None) -> None:
     )
 
 
-def _cookie_manager():
+def _cookie_manager(key: str = "director_cookie_reader"):
     import extra_streamlit_components as stx
 
-    state_key = "_director_cookie_manager"
-    if state_key not in st.session_state:
-        st.session_state[state_key] = stx.CookieManager(key="director_cookie_manager")
-    return st.session_state[state_key]
+    # A fresh Python wrapper is required on every rerun so the component can
+    # return its current browser-side cookies on Streamlit Community Cloud.
+    return stx.CookieManager(key=key)
 
 
-def _browser_cookie() -> str:
+def _browser_cookie(manager=None) -> str:
+    if manager is not None:
+        component_value = manager.get(SESSION_COOKIE_NAME)
+        if component_value:
+            return str(component_value)
     try:
         return str(st.context.cookies.get(SESSION_COOKIE_NAME, ""))
     except (AttributeError, KeyError, TypeError):
         return ""
 
 
-def _set_browser_cookie(token: str, expires_at: int) -> None:
+def _set_browser_cookie(manager, token: str, expires_at: int) -> None:
     try:
         current_url = str(st.context.url)
     except (AttributeError, RuntimeError):
         current_url = ""
-    _cookie_manager().set(
+    manager.set(
         SESSION_COOKIE_NAME,
         token,
         key="director_cookie_set",
@@ -330,9 +333,9 @@ def _set_browser_cookie(token: str, expires_at: int) -> None:
     )
 
 
-def _delete_browser_cookie() -> None:
+def _delete_browser_cookie(manager) -> None:
     try:
-        _cookie_manager().delete(SESSION_COOKIE_NAME, key="director_cookie_delete")
+        manager.delete(SESSION_COOKIE_NAME, key="director_cookie_delete")
     except KeyError:
         # The browser cookie may exist even when the component's first snapshot is empty.
         pass
@@ -348,13 +351,14 @@ def logout_director() -> None:
     access = _secret_section("access")
     session_secret = str(access.get("session_secret", "")).strip()
     password_hash = str(access.get("password_hash", "")).strip()
-    token = str(st.session_state.get(SESSION_TOKEN_STATE_KEY, "")) or _browser_cookie()
+    manager = _cookie_manager("director_cookie_logout_manager")
+    token = str(st.session_state.get(SESSION_TOKEN_STATE_KEY, "")) or _browser_cookie(manager)
     try:
         if token and session_secret and password_hash:
             revoke_persistent_session(token, session_secret, password_hash)
     finally:
         _clear_auth_state()
-        _delete_browser_cookie()
+        _delete_browser_cookie(manager)
 
 
 def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
@@ -383,7 +387,8 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
         return {"name": st.session_state.get("director_display_name", display_name)}
 
     _clear_auth_state()
-    cookie_token = _browser_cookie()
+    manager = _cookie_manager()
+    cookie_token = _browser_cookie(manager)
     if cookie_token and validate_persistent_session(
         cookie_token,
         session_secret,
@@ -394,7 +399,7 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
         st.session_state[SESSION_TOKEN_STATE_KEY] = cookie_token
         return {"name": display_name}
     if cookie_token:
-        _delete_browser_cookie()
+        _delete_browser_cookie(manager)
 
     _show_auth_logo(logo_path)
     st.title(":material/lock: Connexion")
@@ -451,7 +456,7 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
                 st.session_state.director_authenticated = True
                 st.session_state.director_display_name = display_name
                 st.session_state[SESSION_TOKEN_STATE_KEY] = token
-                _set_browser_cookie(token, claims.expires_at)
+                _set_browser_cookie(manager, token, claims.expires_at)
                 st.success("Connexion sécurisée établie.", icon=":material/verified_user:")
                 # The cookie component completes client-side and triggers the next rerun.
                 st.stop()

@@ -127,14 +127,33 @@ class AuthTest(unittest.TestCase):
         expires_at = int(datetime.now(timezone.utc).timestamp()) + SESSION_TTL_SECONDS
         with (
             patch.object(auth.st, "context", SimpleNamespace(url="https://app.example.test/admin")),
-            patch("core.auth._cookie_manager", return_value=manager),
         ):
-            auth._set_browser_cookie("signed-token", expires_at)
+            auth._set_browser_cookie(manager, "signed-token", expires_at)
         _, kwargs = manager.set.call_args
         self.assertTrue(kwargs["secure"])
         self.assertEqual(kwargs["same_site"], "strict")
         self.assertEqual(kwargs["path"], "/")
         self.assertEqual(kwargs["max_age"], SESSION_TTL_SECONDS)
+
+    def test_browser_cookie_prefers_component_value_on_community_cloud(self):
+        manager = Mock()
+        manager.get.return_value = "component-token"
+        with patch.object(
+            auth.st,
+            "context",
+            SimpleNamespace(cookies={auth.SESSION_COOKIE_NAME: "context-token"}),
+        ):
+            self.assertEqual(auth._browser_cookie(manager), "component-token")
+
+    def test_browser_cookie_falls_back_to_streamlit_context(self):
+        manager = Mock()
+        manager.get.return_value = None
+        with patch.object(
+            auth.st,
+            "context",
+            SimpleNamespace(cookies={auth.SESSION_COOKIE_NAME: "context-token"}),
+        ):
+            self.assertEqual(auth._browser_cookie(manager), "context-token")
 
 
 if __name__ == "__main__":
