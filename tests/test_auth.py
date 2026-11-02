@@ -3,7 +3,7 @@ import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from core import auth
 from core.auth import (
@@ -122,38 +122,109 @@ class AuthTest(unittest.TestCase):
     def test_missing_token_cannot_authenticate(self):
         self.assertIsNone(validate_session_token("", "s" * 48, "$argon2id$hash"))
 
-    def test_production_cookie_is_secure_strict_and_expiring(self):
-        manager = Mock()
-        expires_at = int(datetime.now(timezone.utc).timestamp()) + SESSION_TTL_SECONDS
-        with (
-            patch.object(auth.st, "context", SimpleNamespace(url="https://app.example.test/admin")),
-        ):
-            auth._set_browser_cookie(manager, "signed-token", expires_at)
-        _, kwargs = manager.set.call_args
-        self.assertTrue(kwargs["secure"])
-        self.assertEqual(kwargs["same_site"], "strict")
-        self.assertEqual(kwargs["path"], "/")
-        self.assertEqual(kwargs["max_age"], SESSION_TTL_SECONDS)
+    def test_first_party_cookie_component_sets_required_security_attributes(self):
+        source = auth._COOKIE_COMPONENT_JS
+        self.assertIn("document.cookie", source)
+        self.assertIn("Path=/", source)
+        self.assertIn("SameSite=Strict", source)
+        self.assertIn('attributes.push("Secure")', source)
+        self.assertIn("Max-Age=", source)
+        self.assertIn("Expires=", source)
 
-    def test_browser_cookie_prefers_component_value_on_community_cloud(self):
-        manager = Mock()
-        manager.get.return_value = "component-token"
+    def test_browser_cookie_uses_first_party_component_on_community_cloud(self):
         with patch.object(
             auth.st,
             "context",
-            SimpleNamespace(cookies={auth.SESSION_COOKIE_NAME: "context-token"}),
-        ):
-            self.assertEqual(auth._browser_cookie(manager), "component-token")
+            SimpleNamespace(cookies={}),
+        ), patch.object(
+            auth,
+            "_cookie_action",
+            return_value={"ready": True, "ok": True, "value": "component-token"},
+        ) as cookie_action:
+            self.assertEqual(auth._browser_cookie(), (True, "component-token"))
+        cookie_action.assert_called_once_with(
+            "read", key="director_first_party_cookie_reader"
+        )
 
     def test_browser_cookie_falls_back_to_streamlit_context(self):
-        manager = Mock()
-        manager.get.return_value = None
         with patch.object(
             auth.st,
             "context",
             SimpleNamespace(cookies={auth.SESSION_COOKIE_NAME: "context-token"}),
         ):
-            self.assertEqual(auth._browser_cookie(manager), "context-token")
+            self.assertEqual(auth._browser_cookie(), (True, "context-token"))
+
+    def test_browser_cookie_waits_for_component_before_showing_login(self):
+        with patch.object(
+            auth.st,
+            "context",
+            SimpleNamespace(cookies={}),
+        ), patch.object(auth, "_cookie_action", return_value=None):
+            self.assertEqual(auth._browser_cookie(), (False, ""))
+
+    def test_pending_cookie_write_is_kept_until_browser_confirmation(self):
+        state = {
+            auth.SESSION_COOKIE_WRITE_PENDING_KEY: {
+                "token": "signed-token",
+                "expires_at": 123456,
+            }
+        }
+        with (
+            patch.object(auth.st, "session_state", state),
+            patch.object(auth, "_set_browser_cookie", return_value=None),
+            patch.object(auth.st, "caption"),
+            patch.object(auth.st, "stop", side_effect=RuntimeError("stopped")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                auth._complete_pending_cookie_actions("s" * 48, "$argon2id$hash")
+        self.assertIn(auth.SESSION_COOKIE_WRITE_PENDING_KEY, state)
+
+    def test_confirmed_cookie_write_unlocks_session_state(self):
+        state = {
+            auth.SESSION_COOKIE_WRITE_PENDING_KEY: {
+                "token": "signed-token",
+                "expires_at": 123456,
+            }
+        }
+        with (
+            patch.object(auth.st, "session_state", state),
+            patch.object(auth, "_set_browser_cookie", return_value=True),
+        ):
+            auth._complete_pending_cookie_actions("s" * 48, "$argon2id$hash")
+        self.assertNotIn(auth.SESSION_COOKIE_WRITE_PENDING_KEY, state)
+
+    def test_logout_cleanup_never_blocks_after_server_revocation(self):
+        state = {
+            auth.SESSION_COOKIE_DELETE_PENDING_KEY: True,
+            auth.SESSION_COOKIE_DELETE_NONCE_KEY: "nonce",
+        }
+        with (
+            patch.object(auth.st, "session_state", state),
+            patch.object(auth, "_delete_browser_cookie", return_value=None) as delete,
+        ):
+            skip_restore = auth._complete_pending_cookie_actions(
+                "s" * 48,
+                "$argon2id$hash",
+            )
+        delete.assert_called_once_with()
+        self.assertTrue(skip_restore)
+        self.assertNotIn(auth.SESSION_COOKIE_DELETE_PENDING_KEY, state)
+
+    def test_logout_queues_confirmed_browser_deletion_after_revocation(self):
+        state = {auth.SESSION_TOKEN_STATE_KEY: "signed-token"}
+        with (
+            patch.object(auth.st, "session_state", state),
+            patch.object(
+                auth,
+                "_secret_section",
+                return_value={"session_secret": "s" * 48, "password_hash": "$argon2id$hash"},
+            ),
+            patch.object(auth, "revoke_persistent_session") as revoke,
+        ):
+            auth.logout_director()
+        revoke.assert_called_once_with("signed-token", "s" * 48, "$argon2id$hash")
+        self.assertTrue(state[auth.SESSION_COOKIE_DELETE_PENDING_KEY])
+        self.assertNotIn(auth.SESSION_TOKEN_STATE_KEY, state)
 
 
 if __name__ == "__main__":

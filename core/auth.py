@@ -32,6 +32,9 @@ LOCKOUT_SECONDS = 5 * 60
 SESSION_TTL_SECONDS = 12 * 60 * 60
 SESSION_COOKIE_NAME = "chill_point_director_session"
 SESSION_TOKEN_STATE_KEY = "director_session_token"
+SESSION_COOKIE_WRITE_PENDING_KEY = "director_cookie_write_pending"
+SESSION_COOKIE_DELETE_PENDING_KEY = "director_cookie_delete_pending"
+SESSION_COOKIE_DELETE_NONCE_KEY = "director_cookie_delete_nonce"
 SESSION_TOKEN_VERSION = 1
 MAX_SESSION_TOKEN_LENGTH = 1024
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
@@ -42,6 +45,73 @@ PASSWORD_HASHER = PasswordHasher(
     hash_len=32,
     salt_len=16,
     type=Type.ID,
+)
+
+
+# This component deliberately uses Streamlit's v2 API. V1 components run in
+# sandboxed iframes, so cookies written by them can be partitioned or blocked by
+# the browser. V2 executes in the app page and therefore uses the app's
+# first-party cookie jar.
+_COOKIE_COMPONENT_JS = r"""
+function cookieValue(name) {
+    const prefix = `${name}=`;
+    const row = document.cookie
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith(prefix));
+    if (!row) return "";
+    return row.slice(prefix.length);
+}
+
+export default function(component) {
+    const { data, setStateValue } = component;
+    const name = String(data?.name || "");
+    const action = String(data?.action || "read");
+    let value = "";
+    let ok = false;
+
+    try {
+        if (action === "set") {
+            const token = String(data?.value || "");
+            const maxAge = Math.max(0, Number(data?.maxAge || 0));
+            const expiresAt = Number(data?.expiresAt || 0);
+            const attributes = [
+                `Path=/`,
+                `Max-Age=${Math.floor(maxAge)}`,
+                `Expires=${new Date(expiresAt * 1000).toUTCString()}`,
+                `SameSite=Strict`,
+            ];
+            if (window.location.protocol === "https:") attributes.push("Secure");
+            document.cookie = `${name}=${token}; ${attributes.join("; ")}`;
+            value = cookieValue(name);
+            ok = value === token;
+        } else if (action === "delete") {
+            const attributes = [
+                `Path=/`,
+                `Max-Age=0`,
+                `Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
+                `SameSite=Strict`,
+            ];
+            if (window.location.protocol === "https:") attributes.push("Secure");
+            document.cookie = `${name}=; ${attributes.join("; ")}`;
+            value = cookieValue(name);
+            ok = value === "";
+        } else {
+            value = cookieValue(name);
+            ok = true;
+        }
+    } catch (_) {
+        value = "";
+        ok = false;
+    }
+
+    setStateValue("result", JSON.stringify({ready: true, ok, value}));
+}
+"""
+
+_COOKIE_COMPONENT = st.components.v2.component(
+    "chill_point_first_party_session_cookie",
+    js=_COOKIE_COMPONENT_JS,
 )
 
 
@@ -124,7 +194,10 @@ def _base64url_decode(value: str) -> bytes:
     if not value or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
         raise ValueError("Encodage base64url invalide.")
     padding = "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value + padding)
+    decoded = base64.urlsafe_b64decode(value + padding)
+    if _base64url_encode(decoded) != value:
+        raise ValueError("Encodage base64url non canonique.")
+    return decoded
 
 
 def _session_signing_key(session_secret: str, password_hash: str) -> bytes:
@@ -297,48 +370,115 @@ def _show_missing_configuration(logo_path: str | None) -> None:
     )
 
 
-def _cookie_manager(key: str = "director_cookie_reader"):
-    import extra_streamlit_components as stx
-
-    # A fresh Python wrapper is required on every rerun so the component can
-    # return its current browser-side cookies on Streamlit Community Cloud.
-    return stx.CookieManager(key=key)
-
-
-def _browser_cookie(manager=None) -> str:
-    if manager is not None:
-        component_value = manager.get(SESSION_COOKIE_NAME)
-        if component_value:
-            return str(component_value)
-    try:
-        return str(st.context.cookies.get(SESSION_COOKIE_NAME, ""))
-    except (AttributeError, KeyError, TypeError):
-        return ""
-
-
-def _set_browser_cookie(manager, token: str, expires_at: int) -> None:
-    try:
-        current_url = str(st.context.url)
-    except (AttributeError, RuntimeError):
-        current_url = ""
-    manager.set(
-        SESSION_COOKIE_NAME,
-        token,
-        key="director_cookie_set",
-        path="/",
-        expires_at=datetime.fromtimestamp(expires_at, tz=timezone.utc),
-        max_age=SESSION_TTL_SECONDS,
-        secure=current_url.lower().startswith("https://"),
-        same_site="strict",
+def _cookie_action(
+    action: str,
+    *,
+    key: str,
+    value: str = "",
+    expires_at: int = 0,
+) -> Mapping[str, Any] | None:
+    result = _COOKIE_COMPONENT(
+        key=key,
+        data={
+            "action": action,
+            "name": SESSION_COOKIE_NAME,
+            "value": value,
+            "expiresAt": expires_at,
+            "maxAge": SESSION_TTL_SECONDS,
+        },
+        default={"result": ""},
+        on_result_change=lambda: None,
+        height=0,
     )
-
-
-def _delete_browser_cookie(manager) -> None:
     try:
-        manager.delete(SESSION_COOKIE_NAME, key="director_cookie_delete")
-    except KeyError:
-        # The browser cookie may exist even when the component's first snapshot is empty.
+        payload = json.loads(str(result.result or ""))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("ready") is not True:
+        return None
+    return {
+        "ready": True,
+        "ok": payload.get("ok") is True,
+        "value": str(payload.get("value", "")),
+    }
+
+
+def _browser_cookie() -> tuple[bool, str]:
+    """Return (browser_read_completed, token) from the first-party cookie jar."""
+    try:
+        context_value = str(st.context.cookies.get(SESSION_COOKIE_NAME, ""))
+        if context_value:
+            return True, context_value
+    except (AttributeError, KeyError, TypeError):
         pass
+
+    result = _cookie_action("read", key="director_first_party_cookie_reader")
+    if result is None:
+        return False, ""
+    return True, str(result.get("value", ""))
+
+
+def _set_browser_cookie(token: str, expires_at: int) -> bool | None:
+    token_fingerprint = hashlib.sha256(token.encode("ascii")).hexdigest()[:16]
+    result = _cookie_action(
+        "set",
+        key=f"director_first_party_cookie_set_{token_fingerprint}",
+        value=token,
+        expires_at=expires_at,
+    )
+    return None if result is None else result.get("ok") is True
+
+
+def _delete_browser_cookie() -> bool | None:
+    nonce = st.session_state.setdefault(SESSION_COOKIE_DELETE_NONCE_KEY, secrets.token_hex(8))
+    result = _cookie_action(
+        "delete",
+        key=f"director_first_party_cookie_delete_{nonce}",
+    )
+    return None if result is None else result.get("ok") is True
+
+
+def _queue_cookie_delete() -> None:
+    st.session_state[SESSION_COOKIE_DELETE_PENDING_KEY] = True
+    st.session_state[SESSION_COOKIE_DELETE_NONCE_KEY] = secrets.token_hex(8)
+
+
+def _complete_pending_cookie_actions(
+    session_secret: str,
+    password_hash: str,
+) -> bool:
+    skip_cookie_restore = False
+    if st.session_state.get(SESSION_COOKIE_DELETE_PENDING_KEY):
+        # Revocation in PostgreSQL is authoritative. Keep the first-party
+        # component mounted for best-effort browser cleanup, but never leave
+        # the user blocked waiting for a client-side acknowledgement.
+        _delete_browser_cookie()
+        st.session_state.pop(SESSION_COOKIE_DELETE_PENDING_KEY, None)
+        st.session_state.pop(SESSION_COOKIE_DELETE_NONCE_KEY, None)
+        skip_cookie_restore = True
+
+    pending_write = st.session_state.get(SESSION_COOKIE_WRITE_PENDING_KEY)
+    if isinstance(pending_write, Mapping):
+        token = str(pending_write.get("token", ""))
+        expires_at = int(pending_write.get("expires_at", 0))
+        written = _set_browser_cookie(token, expires_at)
+        if written is None:
+            st.caption("Enregistrement de la session sécurisée…")
+            st.stop()
+        st.session_state.pop(SESSION_COOKIE_WRITE_PENDING_KEY, None)
+        if not written:
+            try:
+                revoke_persistent_session(token, session_secret, password_hash)
+            except DatabaseError:
+                pass
+            finally:
+                _clear_auth_state()
+            st.error(
+                "Le navigateur a refusé l’enregistrement de la session sécurisée.",
+                icon=":material/cookie_off:",
+            )
+            st.stop()
+    return skip_cookie_restore
 
 
 def _clear_auth_state() -> None:
@@ -351,14 +491,16 @@ def logout_director() -> None:
     access = _secret_section("access")
     session_secret = str(access.get("session_secret", "")).strip()
     password_hash = str(access.get("password_hash", "")).strip()
-    manager = _cookie_manager("director_cookie_logout_manager")
-    token = str(st.session_state.get(SESSION_TOKEN_STATE_KEY, "")) or _browser_cookie(manager)
+    token = str(st.session_state.get(SESSION_TOKEN_STATE_KEY, ""))
+    if not token:
+        cookie_ready, cookie_token = _browser_cookie()
+        token = cookie_token if cookie_ready else ""
     try:
         if token and session_secret and password_hash:
             revoke_persistent_session(token, session_secret, password_hash)
     finally:
         _clear_auth_state()
-        _delete_browser_cookie(manager)
+        _queue_cookie_delete()
 
 
 def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
@@ -377,6 +519,11 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
         _show_missing_configuration(logo_path)
         st.stop()
 
+    skip_cookie_restore = _complete_pending_cookie_actions(
+        session_secret,
+        configured_password_hash,
+    )
+
     state_token = str(st.session_state.get(SESSION_TOKEN_STATE_KEY, ""))
     if state_token and validate_persistent_session(
         state_token,
@@ -387,8 +534,13 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
         return {"name": st.session_state.get("director_display_name", display_name)}
 
     _clear_auth_state()
-    manager = _cookie_manager()
-    cookie_token = _browser_cookie(manager)
+    if skip_cookie_restore:
+        cookie_ready, cookie_token = True, ""
+    else:
+        cookie_ready, cookie_token = _browser_cookie()
+    if not cookie_ready:
+        st.caption("Vérification de la session sécurisée…")
+        st.stop()
     if cookie_token and validate_persistent_session(
         cookie_token,
         session_secret,
@@ -399,7 +551,7 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
         st.session_state[SESSION_TOKEN_STATE_KEY] = cookie_token
         return {"name": display_name}
     if cookie_token:
-        _delete_browser_cookie(manager)
+        _delete_browser_cookie()
 
     _show_auth_logo(logo_path)
     st.title(":material/lock: Connexion")
@@ -456,10 +608,11 @@ def require_director_auth(logo_path: str | None = None) -> Mapping[str, str]:
                 st.session_state.director_authenticated = True
                 st.session_state.director_display_name = display_name
                 st.session_state[SESSION_TOKEN_STATE_KEY] = token
-                _set_browser_cookie(manager, token, claims.expires_at)
-                st.success("Connexion sécurisée établie.", icon=":material/verified_user:")
-                # The cookie component completes client-side and triggers the next rerun.
-                st.stop()
+                st.session_state[SESSION_COOKIE_WRITE_PENDING_KEY] = {
+                    "token": token,
+                    "expires_at": claims.expires_at,
+                }
+                st.rerun()
             attempts_left = limiter.record_failure()
             if attempts_left:
                 st.error(
