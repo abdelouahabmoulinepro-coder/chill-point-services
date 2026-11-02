@@ -61,22 +61,33 @@ def main() -> None:
     with psycopg.connect(config.url, autocommit=False, sslmode=sslmode, connect_timeout=8) as conn:
         database_name = conn.info.dbname
         with conn.transaction():
-            exists = conn.execute(
-                "SELECT 1 FROM pg_roles WHERE rolname = %s", (args.role,)
+            existing_role = conn.execute(
+                """
+                SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+                FROM pg_roles WHERE rolname = %s
+                """,
+                (args.role,),
             ).fetchone()
             role_identifier = sql.Identifier(args.role)
             password_literal = sql.Literal(password)
-            if exists:
+            if existing_role:
+                if any(existing_role):
+                    raise RuntimeError(
+                        "Le rôle applicatif existant possède des privilèges élevés; "
+                        "rotation annulée."
+                    )
                 conn.execute(
-                    sql.SQL(
-                        "ALTER ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-                    ).format(role_identifier, password_literal),
+                    sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {}").format(
+                        role_identifier,
+                        password_literal,
+                    ),
                 )
             else:
                 conn.execute(
-                    sql.SQL(
-                        "CREATE ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-                    ).format(role_identifier, password_literal),
+                    sql.SQL("CREATE ROLE {} WITH LOGIN PASSWORD {}").format(
+                        role_identifier,
+                        password_literal,
+                    ),
                 )
             conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                 sql.Identifier(database_name), role_identifier

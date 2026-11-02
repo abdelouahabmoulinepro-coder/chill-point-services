@@ -43,6 +43,15 @@ class MigrationDefinitionTest(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("str(POSTGRES_SCHEMA_VERSION)", backup_source)
 
+        provision_source = (
+            Path(__file__).parent.parent / "scripts" / "provision_app_role.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("if any(existing_role)", provision_source)
+        self.assertIn('ALTER ROLE {} WITH LOGIN PASSWORD {}', provision_source)
+        self.assertNotIn(
+            'ALTER ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER', provision_source
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
