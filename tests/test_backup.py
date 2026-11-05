@@ -2,9 +2,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from scripts.backup_postgres import encrypt_dump, write_checksum
+from scripts.backup_postgres import encrypt_dump, wait_for_final_postgres, write_checksum
 from scripts.decrypt_backup import decrypt_backup
 
 
@@ -35,6 +36,29 @@ class BackupEncryptionTest(unittest.TestCase):
                     root / "restored.dump",
                     "phrase-incorrecte-suffisamment-longue",
                 )
+
+    @patch("scripts.backup_postgres.time.sleep")
+    @patch("scripts.backup_postgres.subprocess.run")
+    def test_restore_waits_for_final_server_and_uses_tcp(self, run_mock, sleep_mock):
+        run_mock.side_effect = [
+            CompletedProcess([], 0, stdout="initializing\n", stderr=""),
+            CompletedProcess(
+                [],
+                0,
+                stdout="PostgreSQL init process complete; ready for start up.\n",
+                stderr="",
+            ),
+            CompletedProcess([], 0, stdout="1\n", stderr=""),
+        ]
+
+        wait_for_final_postgres("test-container", "test-password")
+
+        self.assertEqual(run_mock.call_count, 3)
+        probe_command = run_mock.call_args_list[-1].args[0]
+        self.assertIn("psql", probe_command)
+        self.assertIn("-h", probe_command)
+        self.assertIn("127.0.0.1", probe_command)
+        sleep_mock.assert_called_once_with(1)
 
 
 if __name__ == "__main__":

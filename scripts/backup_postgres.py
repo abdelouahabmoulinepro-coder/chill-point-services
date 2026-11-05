@@ -81,6 +81,38 @@ def create_dump(url: str, output: Path) -> None:
         raise RuntimeError("Le dump PostgreSQL n'a pas été produit.")
 
 
+def wait_for_final_postgres(container: str, password: str) -> None:
+    """Wait for the final server, not the transient Docker init server."""
+    initialization_complete = "PostgreSQL init process complete; ready for start up."
+    for _ in range(60):
+        try:
+            logs = subprocess.run(
+                ["docker", "logs", container],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if initialization_complete in (logs.stdout + logs.stderr):
+                probe = subprocess.run(
+                    [
+                        "docker", "exec", "-e", f"PGPASSWORD={password}", container,
+                        "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "restore_test",
+                        "-Atc", "SELECT 1;",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if probe.returncode == 0 and probe.stdout.strip() == "1":
+                    return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1)
+    raise RuntimeError("Le serveur PostgreSQL final du conteneur n'est pas devenu disponible.")
+
+
 def verify_restore(dump_path: Path) -> None:
     container = f"cps-restore-{uuid.uuid4().hex[:10]}"
     password = secrets.token_urlsafe(24)
@@ -93,34 +125,21 @@ def verify_restore(dump_path: Path) -> None:
             "-v", mount,
             POSTGRES_IMAGE,
         ])
-        ready = False
-        for _ in range(30):
-            result = subprocess.run(
-                ["docker", "exec", container, "pg_isready", "-U", "postgres", "-d", "restore_test"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if result.returncode == 0:
-                ready = True
-                break
-            time.sleep(1)
-        if not ready:
-            raise RuntimeError("La base de restauration isolée n'est pas devenue disponible.")
+        wait_for_final_postgres(container, password)
         run([
             "docker", "exec", "-e", f"PGPASSWORD={password}", container,
-            "psql", "-U", "postgres", "-d", "restore_test", "-v", "ON_ERROR_STOP=1",
+            "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "restore_test",
+            "-v", "ON_ERROR_STOP=1",
             "-c", "DROP SCHEMA public CASCADE;",
         ])
         run([
             "docker", "exec", "-e", f"PGPASSWORD={password}", container,
-            "pg_restore", "-U", "postgres", "-d", "restore_test",
+            "pg_restore", "-h", "127.0.0.1", "-U", "postgres", "-d", "restore_test",
             "--no-owner", "--no-acl", f"/backup/{dump_path.name}",
         ])
         result = run([
             "docker", "exec", "-e", f"PGPASSWORD={password}", container,
-            "psql", "-U", "postgres", "-d", "restore_test", "-Atc",
+            "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "restore_test", "-Atc",
             "SELECT COALESCE(MAX(version),0) FROM schema_migrations;",
         ])
         if result.stdout.strip() != str(POSTGRES_SCHEMA_VERSION):
