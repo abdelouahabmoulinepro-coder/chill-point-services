@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import os
 import logging
+import json
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -30,7 +31,7 @@ from core.formatting import DOCUMENT_PATTERNS, STATUS_OPTIONS
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "gestion.db"
-POSTGRES_SCHEMA_VERSION = 2
+POSTGRES_SCHEMA_VERSION = 3
 LOGGER = logging.getLogger(__name__)
 _ACTIVE_POOLS: set[Any] = set()
 
@@ -1020,38 +1021,44 @@ def list_documents(
     )
 
 
+def _get_document_with_connection(
+    conn: _ConnectionAdapter, document_id: int
+) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        SELECT d.*, c.name AS customer_name, c.contact_name, c.email AS customer_email,
+               c.phone AS customer_phone, c.address AS customer_address,
+               c.tax_id AS customer_tax_id,
+               ROUND(d.total - d.paid_amount, 2) AS balance
+        FROM documents d
+        JOIN customers c ON c.id = d.customer_id
+        WHERE d.id = ?
+        """,
+        (document_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Document introuvable.")
+    document = dict(row)
+    document["lines"] = [
+        dict(line)
+        for line in conn.execute(
+            "SELECT * FROM document_lines WHERE document_id = ? ORDER BY id",
+            (document_id,),
+        ).fetchall()
+    ]
+    document["payments"] = [
+        dict(payment)
+        for payment in conn.execute(
+            "SELECT * FROM payments WHERE document_id = ? ORDER BY payment_date DESC, id DESC",
+            (document_id,),
+        ).fetchall()
+    ]
+    return document
+
+
 def get_document(document_id: int) -> dict[str, Any]:
     with connection() as conn:
-        row = conn.execute(
-            """
-            SELECT d.*, c.name AS customer_name, c.contact_name, c.email AS customer_email,
-                   c.phone AS customer_phone, c.address AS customer_address,
-                   c.tax_id AS customer_tax_id,
-                   ROUND(d.total - d.paid_amount, 2) AS balance
-            FROM documents d
-            JOIN customers c ON c.id = d.customer_id
-            WHERE d.id = ?
-            """,
-            (document_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError("Document introuvable.")
-        document = dict(row)
-        document["lines"] = [
-            dict(line)
-            for line in conn.execute(
-                "SELECT * FROM document_lines WHERE document_id = ? ORDER BY id",
-                (document_id,),
-            ).fetchall()
-        ]
-        document["payments"] = [
-            dict(payment)
-            for payment in conn.execute(
-                "SELECT * FROM payments WHERE document_id = ? ORDER BY payment_date DESC, id DESC",
-                (document_id,),
-            ).fetchall()
-        ]
-        return document
+        return _get_document_with_connection(conn, document_id)
 
 
 def update_invoice(
@@ -1064,6 +1071,8 @@ def update_invoice(
     lines: Iterable[dict[str, Any]],
     notes: str = "",
     terms: str = "",
+    change_reason: str = "",
+    changed_by: str = "admin",
 ) -> None:
     issue_iso = issue_date.isoformat() if isinstance(issue_date, date) else str(issue_date)
     due_iso = due_date.isoformat() if isinstance(due_date, date) else (str(due_date) if due_date else None)
@@ -1077,7 +1086,9 @@ def update_invoice(
             f"""
             SELECT doc_type, status, paid_amount,
                    (SELECT COUNT(*) FROM payments WHERE document_id = documents.id)
-                       AS payment_count
+                       AS payment_count,
+                   (SELECT COALESCE(SUM(amount), 0) FROM payments
+                    WHERE document_id = documents.id) AS payment_total
             FROM documents
             WHERE id = ?{lock}
             """,
@@ -1088,20 +1099,84 @@ def update_invoice(
         invoice = dict(row)
         if invoice["doc_type"] != "FACTURE":
             raise InvoiceModificationError("Seules les factures peuvent être modifiées ici.")
-        if invoice["status"] != "Brouillon":
+        if conn.backend == "sqlite" and (
+            invoice["status"] != "Brouillon" or int(invoice["payment_count"])
+        ):
             raise InvoiceModificationError(
-                "Modification impossible : seules les factures au statut Brouillon sont modifiables."
+                "La version SQLite historique conserve la modification limitée aux brouillons sans paiement."
             )
-        if int(invoice["payment_count"]) or _decimal(invoice["paid_amount"]) > 0:
+
+        paid_amount = _round(_decimal(invoice["paid_amount"]))
+        payment_total = _round(_decimal(invoice["payment_total"]))
+        if paid_amount != payment_total:
+            raise DatabaseIntegrityError(
+                "Le total des paiements ne correspond pas au montant encaissé de la facture."
+            )
+        if total < payment_total:
             raise InvoiceModificationError(
-                "Modification impossible : un paiement est déjà enregistré sur cette facture."
+                "Modification impossible : le nouveau total TTC est inférieur aux paiements déjà encaissés. "
+                "Aucun paiement n'a été modifié."
+            )
+
+        new_status = str(invoice["status"])
+        if new_status != "Annulée":
+            if payment_total > 0 and payment_total == total:
+                new_status = "Payée"
+            elif payment_total > 0:
+                new_status = "Partiellement payée"
+
+        if conn.backend == "postgres":
+            reason = change_reason.strip()
+            actor = changed_by.strip() or "admin"
+            if not reason:
+                raise ValueError("Le motif de modification est obligatoire.")
+            previous_document = _get_document_with_connection(conn, document_id)
+            company_row = conn.execute(
+                "SELECT * FROM company_settings WHERE id = 1"
+            ).fetchone()
+            if company_row is None:
+                raise DatabaseIntegrityError("Les paramètres société sont introuvables.")
+            from core.pdf_export import build_document_pdf
+
+            previous_pdf = build_document_pdf(previous_document, dict(company_row))
+            snapshot = json.dumps(
+                previous_document,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            revision_row = conn.execute(
+                """
+                SELECT COALESCE(MAX(revision_no), 0) + 1 AS next_revision
+                FROM invoice_revisions WHERE document_id = ?
+                """,
+                (document_id,),
+            ).fetchone()
+            revision_no = int(dict(revision_row)["next_revision"])
+            conn.execute(
+                """
+                INSERT INTO invoice_revisions
+                    (document_id, revision_no, changed_at, changed_by, change_reason,
+                     snapshot, pdf_bytes)
+                VALUES (?, ?, ?, ?, ?, CAST(? AS JSONB), ?)
+                """,
+                (
+                    document_id,
+                    revision_no,
+                    _now(),
+                    actor,
+                    reason,
+                    snapshot,
+                    previous_pdf,
+                ),
             )
 
         conn.execute(
             """
             UPDATE documents
             SET customer_id = ?, issue_date = ?, due_date = ?, notes = ?, terms = ?,
-                subtotal = ?, tax_total = ?, total = ?, currency = ?
+                subtotal = ?, tax_total = ?, total = ?, paid_amount = ?, status = ?,
+                currency = ?
             WHERE id = ?
             """,
             (
@@ -1113,6 +1188,8 @@ def update_invoice(
                 subtotal,
                 tax_total,
                 total,
+                payment_total,
+                new_status,
                 currency,
                 document_id,
             ),
@@ -1142,6 +1219,36 @@ def update_invoice(
                 for line in calculated
             ],
         )
+
+
+def list_invoice_revisions(document_id: int) -> list[dict[str, Any]]:
+    if get_backend_name() != "postgres":
+        return []
+    return _rows(
+        """
+        SELECT id, revision_no, changed_at, changed_by, change_reason
+        FROM invoice_revisions
+        WHERE document_id = ?
+        ORDER BY revision_no DESC
+        """,
+        (document_id,),
+    )
+
+
+def get_invoice_revision_pdf(revision_id: int, document_id: int) -> bytes:
+    if get_backend_name() != "postgres":
+        raise ValueError("L'historique PDF est disponible uniquement sur PostgreSQL.")
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT pdf_bytes FROM invoice_revisions
+            WHERE id = ? AND document_id = ?
+            """,
+            (revision_id, document_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Version de facture introuvable.")
+        return bytes(dict(row)["pdf_bytes"])
 
 
 def archive_invoice(document_id: int) -> None:

@@ -4,17 +4,19 @@ import pandas as pd
 import streamlit as st
 
 from core.database import (
+    DatabaseIntegrityError,
     InvoiceArchiveError,
-    InvoiceModificationError,
     archive_invoice,
     calculate_lines,
     convert_document,
     create_document,
     find_conversion,
     get_document,
+    get_invoice_revision_pdf,
     get_settings,
     list_customers,
     list_documents,
+    list_invoice_revisions,
     list_items,
     update_invoice,
     update_document_status,
@@ -70,6 +72,7 @@ def clear_invoice_edit_state(document_id: int) -> None:
         "invoice_edit_currency",
         "invoice_edit_notes",
         "invoice_edit_terms",
+        "invoice_edit_reason",
         "invoice_edit_lines_editor",
     ]:
         st.session_state.pop(f"{prefix}_{document_id}", None)
@@ -240,17 +243,11 @@ else:
 
         if document["doc_type"] == "FACTURE":
             invoice_id = int(document["id"])
-            can_edit = (
-                document["status"] == "Brouillon"
-                and not document["payments"]
-                and float(document["paid_amount"]) == 0
-            )
             edit_column, delete_column = st.columns(2)
             if edit_column.button(
                 "Modifier",
                 key=f"edit_invoice_{invoice_id}",
                 icon=":material/edit:",
-                disabled=not can_edit,
                 use_container_width=True,
             ):
                 clear_invoice_edit_state(invoice_id)
@@ -267,11 +264,23 @@ else:
                 st.session_state.pop("editing_invoice_id", None)
                 st.rerun()
 
-            if not can_edit:
-                st.caption(
-                    "Cette facture n'est plus modifiable : seules les factures Brouillon "
-                    "sans paiement peuvent être modifiées."
-                )
+            revisions = list_invoice_revisions(invoice_id)
+            if revisions:
+                with st.expander(f"Historique des modifications ({len(revisions)})"):
+                    for revision in revisions:
+                        revision_no = int(revision["revision_no"])
+                        st.write(
+                            f"Version {revision_no} · {revision['changed_at']} · "
+                            f"{revision['change_reason']}"
+                        )
+                        st.download_button(
+                            f"Télécharger le PDF de la version {revision_no}",
+                            data=get_invoice_revision_pdf(int(revision["id"]), invoice_id),
+                            file_name=f"{document['number']}-version-{revision_no}.pdf",
+                            mime="application/pdf",
+                            key=f"download_invoice_revision_{revision['id']}",
+                            icon=":material/history:",
+                        )
 
             if st.session_state.get("deleting_invoice_id") == invoice_id:
                 st.warning(
@@ -404,6 +413,11 @@ else:
                     value=str(document.get("terms") or ""),
                     key=f"invoice_edit_terms_{invoice_id}",
                 )
+                edited_reason = st.text_input(
+                    "Motif de la modification",
+                    placeholder="Ex. Correction de quantité demandée par le client",
+                    key=f"invoice_edit_reason_{invoice_id}",
+                )
                 save_column, cancel_column = st.columns(2)
                 save_invoice = save_column.button(
                     "Enregistrer les modifications",
@@ -432,6 +446,7 @@ else:
                             lines=edited_invoice_lines.to_dict("records"),
                             notes=edited_notes,
                             terms=edited_terms,
+                            change_reason=edited_reason,
                         )
                         clear_invoice_edit_state(invoice_id)
                         st.session_state.pop("editing_invoice_id", None)
@@ -439,5 +454,5 @@ else:
                             f"La facture {document['number']} a été modifiée avec succès."
                         )
                         st.rerun()
-                    except (InvoiceModificationError, ValueError) as error:
+                    except (DatabaseIntegrityError, ValueError) as error:
                         st.error(str(error), icon=":material/block:")

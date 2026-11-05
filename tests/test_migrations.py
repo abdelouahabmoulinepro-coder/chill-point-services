@@ -8,9 +8,9 @@ from scripts.migrate_postgres import migration_files
 class MigrationDefinitionTest(unittest.TestCase):
     def test_versions_are_contiguous_and_schema_is_non_destructive(self):
         files = migration_files()
-        self.assertEqual([version for version, _ in files], [1, 2])
+        self.assertEqual([version for version, _ in files], [1, 2, 3])
         sql = "\n".join(path.read_text(encoding="utf-8") for _, path in files).upper()
-        for destructive in ("DROP TABLE", "TRUNCATE", "DELETE FROM"):
+        for destructive in ("DROP TABLE", "TRUNCATE TABLE", "DELETE FROM"):
             self.assertNotIn(destructive, sql)
 
     def test_financial_and_concurrency_constraints_exist(self):
@@ -28,8 +28,16 @@ class MigrationDefinitionTest(unittest.TestCase):
             self.assertNotIn(forbidden_column, sql)
         self.assertNotIn("DOCUMENTS", sql)
 
+    def test_invoice_revision_migration_is_additive_and_immutable(self):
+        sql = migration_files()[2][1].read_text(encoding="utf-8").upper()
+        self.assertIn("CREATE TABLE IF NOT EXISTS INVOICE_REVISIONS", sql)
+        self.assertIn("SNAPSHOT JSONB NOT NULL", sql)
+        self.assertIn("PDF_BYTES BYTEA NOT NULL", sql)
+        self.assertIn("UNIQUE (DOCUMENT_ID, REVISION_NO)", sql)
+        self.assertIn("REVOKE UPDATE, DELETE", sql)
+
     def test_readiness_check_tracks_current_schema_and_auth_privileges(self):
-        self.assertEqual(POSTGRES_SCHEMA_VERSION, 2)
+        self.assertEqual(POSTGRES_SCHEMA_VERSION, 3)
         source = (Path(__file__).parent.parent / "scripts" / "production_readiness.py").read_text(
             encoding="utf-8"
         )

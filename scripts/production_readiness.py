@@ -22,6 +22,7 @@ BUSINESS_TABLES = (
     "document_lines",
     "payments",
     "client_requests",
+    "invoice_revisions",
 )
 
 
@@ -83,6 +84,18 @@ def main() -> None:
             if not allowed:
                 raise RuntimeError(
                     f"Privilège {privilege} absent pour auth_sessions."
+                )
+        if not conn.execute(
+            "SELECT has_table_privilege(current_user, 'public.invoice_revisions', 'INSERT')"
+        ).fetchone()[0]:
+            raise RuntimeError("Privilège INSERT absent pour invoice_revisions.")
+        for forbidden in ("UPDATE", "DELETE"):
+            if conn.execute(
+                "SELECT has_table_privilege(current_user, 'public.invoice_revisions', %s)",
+                (forbidden,),
+            ).fetchone()[0]:
+                raise RuntimeError(
+                    f"Privilège {forbidden} interdit sur invoice_revisions."
                 )
         index_exists = conn.execute(
             "SELECT to_regclass('public.uq_documents_source_type') IS NOT NULL"

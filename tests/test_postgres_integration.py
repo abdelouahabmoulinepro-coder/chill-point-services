@@ -201,98 +201,135 @@ class PostgresIntegrationTest(unittest.TestCase):
                 with patch("core.database.connection", isolated_connection):
                     first_customer, _ = self.fake_customer()
                     second_customer, _ = self.fake_customer()
-                    invoice_id, invoice_number = database.create_document(
-                        doc_type="FACTURE",
-                        customer_id=first_customer,
-                        issue_date=date(2093, 4, 10),
-                        due_date=date(2093, 5, 10),
-                        status="Brouillon",
-                        currency="MAD",
-                        lines=[
-                            {
-                                "description": "Facture fictive modification PostgreSQL",
-                                "quantity": Decimal("1"),
-                                "unit_price": Decimal("100"),
-                                "vat_rate": Decimal("20"),
-                            }
-                        ],
-                    )
-                    database.update_invoice(
-                        invoice_id,
-                        customer_id=second_customer,
-                        issue_date=date(2093, 4, 11),
-                        due_date=date(2093, 5, 11),
-                        currency="EUR",
-                        lines=[
-                            {
-                                "description": "Prestation fictive modifiée PostgreSQL",
-                                "quantity": Decimal("2"),
-                                "unit": "heure",
-                                "unit_price": Decimal("100"),
-                                "discount_rate": Decimal("10"),
-                                "vat_rate": Decimal("20"),
-                            }
-                        ],
-                        notes="Note fictive modifiée",
-                        terms="Conditions fictives modifiées",
-                    )
-                    updated = database.get_document(invoice_id)
-                    self.assertEqual(updated["id"], invoice_id)
-                    self.assertEqual(updated["number"], invoice_number)
-                    self.assertEqual(updated["customer_id"], second_customer)
-                    self.assertEqual(updated["subtotal"], Decimal("180.00"))
-                    self.assertEqual(updated["tax_total"], Decimal("36.00"))
-                    self.assertEqual(updated["total"], Decimal("216.00"))
-
-                    database.archive_invoice(invoice_id)
-                    archived = database.get_document(invoice_id)
-                    self.assertEqual(archived["status"], "Annulée")
-                    self.assertEqual(archived["number"], invoice_number)
-                    self.assertEqual(len(archived["lines"]), 1)
-                    self.assertNotIn(
-                        invoice_id,
-                        [
-                            row["id"]
-                            for row in database.list_documents(include_archived=False)
-                        ],
-                    )
-
-                    paid_id, _ = database.create_document(
-                        doc_type="FACTURE",
-                        customer_id=first_customer,
-                        issue_date=date(2093, 4, 12),
-                        due_date=None,
-                        status="Brouillon",
-                        currency="MAD",
-                        lines=[
-                            {
-                                "description": "Facture fictive payée PostgreSQL",
-                                "quantity": Decimal("1"),
-                                "unit_price": Decimal("100"),
-                            }
-                        ],
-                    )
-                    database.record_payment(
-                        paid_id,
-                        date(2093, 4, 12),
-                        Decimal("10"),
-                        "Test",
-                    )
-                    with self.assertRaises(database.InvoiceModificationError):
-                        database.update_invoice(
-                            paid_id,
-                            customer_id=second_customer,
-                            issue_date=date(2093, 4, 13),
-                            due_date=None,
+                    def create_invoice(status: str, day: int, total: str = "100"):
+                        return database.create_document(
+                            doc_type="FACTURE",
+                            customer_id=first_customer,
+                            issue_date=date(2093, 4, day),
+                            due_date=date(2093, 5, day),
+                            status=status,
                             currency="MAD",
                             lines=[
                                 {
-                                    "description": "Modification refusée",
-                                    "quantity": 1,
-                                    "unit_price": 1,
+                                    "description": f"Version originale fictive {status}",
+                                    "quantity": Decimal("1"),
+                                    "unit_price": Decimal(total),
                                 }
                             ],
                         )
+
+                    def edit_invoice(
+                        invoice_id: int,
+                        day: int,
+                        description: str,
+                        unit_price: str,
+                        *,
+                        quantity: str = "1",
+                        discount: str = "0",
+                        vat: str = "0",
+                    ) -> None:
+                        database.update_invoice(
+                            invoice_id,
+                            customer_id=second_customer,
+                            issue_date=date(2093, 4, day),
+                            due_date=date(2093, 5, day),
+                            currency="EUR",
+                            lines=[
+                                {
+                                    "description": description,
+                                    "quantity": Decimal(quantity),
+                                    "unit": "heure",
+                                    "unit_price": Decimal(unit_price),
+                                    "discount_rate": Decimal(discount),
+                                    "vat_rate": Decimal(vat),
+                                }
+                            ],
+                            notes="Note fictive modifiée",
+                            terms="Conditions fictives modifiées",
+                            change_reason=f"Test fictif {description}",
+                        )
+
+                    draft_id, draft_number = create_invoice("Brouillon", 10)
+                    edit_invoice(
+                        draft_id,
+                        11,
+                        "Brouillon fictif modifié",
+                        "100",
+                        quantity="2",
+                        discount="10",
+                        vat="20",
+                    )
+                    draft = database.get_document(draft_id)
+                    self.assertEqual((draft["id"], draft["number"]), (draft_id, draft_number))
+                    self.assertEqual(draft["customer_id"], second_customer)
+                    self.assertEqual(draft["subtotal"], Decimal("180.00"))
+                    self.assertEqual(draft["tax_total"], Decimal("36.00"))
+                    self.assertEqual(draft["total"], Decimal("216.00"))
+                    draft_revisions = database.list_invoice_revisions(draft_id)
+                    self.assertEqual(len(draft_revisions), 1)
+                    self.assertTrue(
+                        database.get_invoice_revision_pdf(
+                            int(draft_revisions[0]["id"]), draft_id
+                        ).startswith(b"%PDF")
+                    )
+                    snapshot = raw.execute(
+                        "SELECT snapshot FROM invoice_revisions WHERE document_id = %s",
+                        (draft_id,),
+                    ).fetchone()["snapshot"]
+                    self.assertEqual(snapshot["number"], draft_number)
+                    self.assertEqual(
+                        snapshot["lines"][0]["description"],
+                        "Version originale fictive Brouillon",
+                    )
+
+                    sent_id, sent_number = create_invoice("Envoyée", 12)
+                    edit_invoice(sent_id, 13, "Envoyée fictive modifiée", "125")
+                    sent = database.get_document(sent_id)
+                    self.assertEqual(sent["status"], "Envoyée")
+                    self.assertEqual(sent["number"], sent_number)
+                    self.assertEqual(len(database.list_invoice_revisions(sent_id)), 1)
+
+                    paid_id, paid_number = create_invoice("Envoyée", 14)
+                    payment_id = database.record_payment(
+                        paid_id, date(2093, 4, 14), Decimal("100"), "Test fictif"
+                    )
+                    self.assertEqual(database.get_document(paid_id)["status"], "Payée")
+                    edit_invoice(paid_id, 15, "Payée fictive même total", "100")
+                    paid_same_total = database.get_document(paid_id)
+                    self.assertEqual(paid_same_total["status"], "Payée")
+                    self.assertEqual(paid_same_total["number"], paid_number)
+                    self.assertEqual(paid_same_total["paid_amount"], Decimal("100.00"))
+                    self.assertEqual(paid_same_total["payments"][0]["id"], payment_id)
+
+                    edit_invoice(paid_id, 16, "Payée fictive total augmenté", "150")
+                    paid_increased = database.get_document(paid_id)
+                    self.assertEqual(paid_increased["status"], "Partiellement payée")
+                    self.assertEqual(paid_increased["paid_amount"], Decimal("100.00"))
+                    self.assertEqual(len(paid_increased["payments"]), 1)
+                    self.assertEqual(len(database.list_invoice_revisions(paid_id)), 2)
+
+                    revision_count_before_refusal = len(
+                        database.list_invoice_revisions(paid_id)
+                    )
+                    with self.assertRaises(database.InvoiceModificationError):
+                        edit_invoice(paid_id, 17, "Total inférieur refusé", "99")
+                    paid_after_refusal = database.get_document(paid_id)
+                    self.assertEqual(paid_after_refusal["total"], Decimal("150.00"))
+                    self.assertEqual(paid_after_refusal["paid_amount"], Decimal("100.00"))
+                    self.assertEqual(len(paid_after_refusal["payments"]), 1)
+                    self.assertEqual(
+                        len(database.list_invoice_revisions(paid_id)),
+                        revision_count_before_refusal,
+                    )
+
+                    cancelled_id, cancelled_number = create_invoice("Annulée", 18)
+                    edit_invoice(cancelled_id, 19, "Annulée fictive modifiée", "175")
+                    cancelled = database.get_document(cancelled_id)
+                    self.assertEqual(cancelled["status"], "Annulée")
+                    self.assertEqual(cancelled["number"], cancelled_number)
+                    self.assertEqual(cancelled["total"], Decimal("175.00"))
+                    self.assertEqual(len(database.list_invoice_revisions(cancelled_id)), 1)
+
                     with self.assertRaises(database.InvoiceArchiveError):
                         database.archive_invoice(paid_id)
                     self.assertEqual(len(database.get_document(paid_id)["payments"]), 1)
