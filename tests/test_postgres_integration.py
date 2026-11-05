@@ -113,6 +113,217 @@ class PostgresIntegrationTest(unittest.TestCase):
             finally:
                 raw.rollback()
 
+    def test_customer_update_delete_and_dependency_protection(self):
+        url = database._postgres_url()
+        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        with psycopg.connect(
+            url,
+            sslmode=sslmode,
+            connect_timeout=8,
+            row_factory=dict_row,
+        ) as raw:
+            adapter = database._ConnectionAdapter(raw, "postgres")
+
+            @contextmanager
+            def isolated_connection():
+                yield adapter
+
+            try:
+                with patch("core.database.connection", isolated_connection):
+                    control_id, _ = self.fake_customer()
+                    customer_id, _ = self.fake_customer()
+                    database.update_customer(
+                        customer_id,
+                        {
+                            "name": "Client fictif PostgreSQL modifié",
+                            "kind": "Entreprise",
+                            "email": "modified-postgres@example.test",
+                            "code": f"UPDATED-{uuid.uuid4().hex[:10].upper()}",
+                        },
+                    )
+                    updated = database.get_customer(customer_id)
+                    self.assertEqual(updated["id"], customer_id)
+                    self.assertEqual(updated["email"], "modified-postgres@example.test")
+
+                    database.delete_customer(customer_id)
+                    self.assertIsNone(database.get_customer(customer_id))
+
+                    protected_id, _ = self.fake_customer()
+                    document_id, _ = database.create_document(
+                        doc_type="FACTURE",
+                        customer_id=protected_id,
+                        issue_date=date(2094, 1, 10),
+                        due_date=None,
+                        status="Envoyée",
+                        currency="MAD",
+                        lines=[
+                            {
+                                "description": "Facture fictive protection client",
+                                "quantity": 1,
+                                "unit_price": 100,
+                            }
+                        ],
+                    )
+                    database.record_payment(
+                        document_id,
+                        date(2094, 1, 11),
+                        Decimal("10"),
+                        "Test",
+                    )
+                    with self.assertRaises(database.CustomerInUseError):
+                        database.delete_customer(protected_id)
+
+                    self.assertIsNotNone(database.get_customer(protected_id))
+                    self.assertEqual(
+                        database.get_document(document_id)["customer_id"],
+                        protected_id,
+                    )
+                    self.assertIsNotNone(database.get_customer(control_id))
+            finally:
+                raw.rollback()
+
+    def test_invoice_update_archive_and_protections(self):
+        url = database._postgres_url()
+        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        with psycopg.connect(
+            url,
+            sslmode=sslmode,
+            connect_timeout=8,
+            row_factory=dict_row,
+        ) as raw:
+            adapter = database._ConnectionAdapter(raw, "postgres")
+
+            @contextmanager
+            def isolated_connection():
+                yield adapter
+
+            try:
+                with patch("core.database.connection", isolated_connection):
+                    first_customer, _ = self.fake_customer()
+                    second_customer, _ = self.fake_customer()
+                    invoice_id, invoice_number = database.create_document(
+                        doc_type="FACTURE",
+                        customer_id=first_customer,
+                        issue_date=date(2093, 4, 10),
+                        due_date=date(2093, 5, 10),
+                        status="Brouillon",
+                        currency="MAD",
+                        lines=[
+                            {
+                                "description": "Facture fictive modification PostgreSQL",
+                                "quantity": Decimal("1"),
+                                "unit_price": Decimal("100"),
+                                "vat_rate": Decimal("20"),
+                            }
+                        ],
+                    )
+                    database.update_invoice(
+                        invoice_id,
+                        customer_id=second_customer,
+                        issue_date=date(2093, 4, 11),
+                        due_date=date(2093, 5, 11),
+                        currency="EUR",
+                        lines=[
+                            {
+                                "description": "Prestation fictive modifiée PostgreSQL",
+                                "quantity": Decimal("2"),
+                                "unit": "heure",
+                                "unit_price": Decimal("100"),
+                                "discount_rate": Decimal("10"),
+                                "vat_rate": Decimal("20"),
+                            }
+                        ],
+                        notes="Note fictive modifiée",
+                        terms="Conditions fictives modifiées",
+                    )
+                    updated = database.get_document(invoice_id)
+                    self.assertEqual(updated["id"], invoice_id)
+                    self.assertEqual(updated["number"], invoice_number)
+                    self.assertEqual(updated["customer_id"], second_customer)
+                    self.assertEqual(updated["subtotal"], Decimal("180.00"))
+                    self.assertEqual(updated["tax_total"], Decimal("36.00"))
+                    self.assertEqual(updated["total"], Decimal("216.00"))
+
+                    database.archive_invoice(invoice_id)
+                    archived = database.get_document(invoice_id)
+                    self.assertEqual(archived["status"], "Annulée")
+                    self.assertEqual(archived["number"], invoice_number)
+                    self.assertEqual(len(archived["lines"]), 1)
+                    self.assertNotIn(
+                        invoice_id,
+                        [
+                            row["id"]
+                            for row in database.list_documents(include_archived=False)
+                        ],
+                    )
+
+                    paid_id, _ = database.create_document(
+                        doc_type="FACTURE",
+                        customer_id=first_customer,
+                        issue_date=date(2093, 4, 12),
+                        due_date=None,
+                        status="Brouillon",
+                        currency="MAD",
+                        lines=[
+                            {
+                                "description": "Facture fictive payée PostgreSQL",
+                                "quantity": Decimal("1"),
+                                "unit_price": Decimal("100"),
+                            }
+                        ],
+                    )
+                    database.record_payment(
+                        paid_id,
+                        date(2093, 4, 12),
+                        Decimal("10"),
+                        "Test",
+                    )
+                    with self.assertRaises(database.InvoiceModificationError):
+                        database.update_invoice(
+                            paid_id,
+                            customer_id=second_customer,
+                            issue_date=date(2093, 4, 13),
+                            due_date=None,
+                            currency="MAD",
+                            lines=[
+                                {
+                                    "description": "Modification refusée",
+                                    "quantity": 1,
+                                    "unit_price": 1,
+                                }
+                            ],
+                        )
+                    with self.assertRaises(database.InvoiceArchiveError):
+                        database.archive_invoice(paid_id)
+                    self.assertEqual(len(database.get_document(paid_id)["payments"]), 1)
+
+                    linked_id, _ = database.create_document(
+                        doc_type="FACTURE",
+                        customer_id=first_customer,
+                        issue_date=date(2093, 4, 14),
+                        due_date=None,
+                        status="Envoyée",
+                        currency="MAD",
+                        lines=[
+                            {
+                                "description": "Facture fictive liée PostgreSQL",
+                                "quantity": 1,
+                                "unit_price": 50,
+                            }
+                        ],
+                    )
+                    with self.assertRaises(ValueError):
+                        database.update_document_status(linked_id, "Brouillon")
+                    delivery_note_id, _ = database.convert_document(linked_id, "BL")
+                    with self.assertRaises(database.InvoiceArchiveError):
+                        database.archive_invoice(linked_id)
+                    self.assertEqual(
+                        database.get_document(delivery_note_id)["source_document_id"],
+                        linked_id,
+                    )
+            finally:
+                raw.rollback()
+
     def test_workflow_and_new_process_persistence(self):
         customer_id, code = self.fake_customer()
         document_id, _ = database.create_document(

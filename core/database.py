@@ -59,6 +59,18 @@ class DuplicateValueError(DatabaseIntegrityError):
     pass
 
 
+class CustomerInUseError(DatabaseIntegrityError):
+    pass
+
+
+class InvoiceModificationError(DatabaseIntegrityError):
+    pass
+
+
+class InvoiceArchiveError(DatabaseIntegrityError):
+    pass
+
+
 def _secret_database_section() -> Mapping[str, Any]:
     try:
         section = st.secrets.get("database", {})
@@ -669,6 +681,92 @@ def add_customer(values: dict[str, Any]) -> int:
         return customer_id
 
 
+def get_customer(customer_id: int) -> dict[str, Any] | None:
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?",
+            (customer_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def update_customer(customer_id: int, values: dict[str, Any]) -> None:
+    name = str(values.get("name", "")).strip()
+    kind = str(values.get("kind", "Entreprise")).strip()
+    if not name:
+        raise ValueError("Le nom du client est obligatoire.")
+    if kind not in {"Entreprise", "Particulier"}:
+        raise ValueError("Le type de client est invalide.")
+
+    with connection() as conn:
+        lock = " FOR UPDATE" if conn.backend == "postgres" else ""
+        current = conn.execute(
+            f"SELECT code FROM customers WHERE id = ?{lock}",
+            (customer_id,),
+        ).fetchone()
+        if current is None:
+            raise ValueError("Client introuvable.")
+        current_code = current["code"] if conn.backend == "postgres" else current[0]
+        code = str(values.get("code") or current_code or "").strip() or None
+        conn.execute(
+            """
+            UPDATE customers
+            SET code = ?, name = ?, kind = ?, contact_name = ?, email = ?,
+                phone = ?, address = ?, tax_id = ?
+            WHERE id = ?
+            """,
+            (
+                code,
+                name,
+                kind,
+                str(values.get("contact_name", "")).strip(),
+                str(values.get("email", "")).strip(),
+                str(values.get("phone", "")).strip(),
+                str(values.get("address", "")).strip(),
+                str(values.get("tax_id", "")).strip(),
+                customer_id,
+            ),
+        )
+
+
+def delete_customer(customer_id: int) -> None:
+    with connection() as conn:
+        lock = " FOR UPDATE" if conn.backend == "postgres" else ""
+        customer = conn.execute(
+            f"SELECT id FROM customers WHERE id = ?{lock}",
+            (customer_id,),
+        ).fetchone()
+        if customer is None:
+            raise ValueError("Client introuvable.")
+
+        dependencies = dict(
+            conn.execute(
+                """
+                SELECT COUNT(DISTINCT d.id) AS document_count,
+                       COUNT(DISTINCT CASE WHEN d.doc_type = 'FACTURE' THEN d.id END)
+                           AS invoice_count,
+                       COUNT(DISTINCT CASE WHEN d.doc_type IN ('DEVIS', 'PROFORMA') THEN d.id END)
+                           AS quote_count,
+                       COUNT(DISTINCT p.id) AS payment_count
+                FROM documents d
+                LEFT JOIN payments p ON p.document_id = d.id
+                WHERE d.customer_id = ?
+                """,
+                (customer_id,),
+            ).fetchone()
+        )
+        if int(dependencies["document_count"]):
+            raise CustomerInUseError(
+                "Suppression impossible : ce client possède "
+                f"{dependencies['document_count']} document(s), dont "
+                f"{dependencies['invoice_count']} facture(s), "
+                f"{dependencies['quote_count']} devis/proforma et "
+                f"{dependencies['payment_count']} paiement(s). "
+                "Aucun document associé n'a été supprimé."
+            )
+        conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+
+
 def list_customers(search: str = "", active_only: bool = True) -> list[dict[str, Any]]:
     postgres = get_backend_name() == "postgres"
     clauses = []
@@ -887,7 +985,10 @@ def create_document(
 
 
 def list_documents(
-    search: str = "", doc_type: str | None = None, status: str | None = None
+    search: str = "",
+    doc_type: str | None = None,
+    status: str | None = None,
+    include_archived: bool = True,
 ) -> list[dict[str, Any]]:
     postgres = get_backend_name() == "postgres"
     clauses: list[str] = []
@@ -903,6 +1004,8 @@ def list_documents(
     if status:
         clauses.append("d.status = ?")
         params.append(status)
+    if not include_archived:
+        clauses.append("NOT (d.doc_type = 'FACTURE' AND d.status = 'Annulée')")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return _rows(
         f"""
@@ -951,18 +1054,155 @@ def get_document(document_id: int) -> dict[str, Any]:
         return document
 
 
+def update_invoice(
+    document_id: int,
+    *,
+    customer_id: int,
+    issue_date: date | str,
+    due_date: date | str | None,
+    currency: str,
+    lines: Iterable[dict[str, Any]],
+    notes: str = "",
+    terms: str = "",
+) -> None:
+    issue_iso = issue_date.isoformat() if isinstance(issue_date, date) else str(issue_date)
+    due_iso = due_date.isoformat() if isinstance(due_date, date) else (str(due_date) if due_date else None)
+    calculated, subtotal, tax_total, total = calculate_lines(lines)
+    if not calculated:
+        raise ValueError("Ajoutez au moins une ligne valide à la facture.")
+
+    with connection() as conn:
+        lock = " FOR UPDATE" if conn.backend == "postgres" else ""
+        row = conn.execute(
+            f"""
+            SELECT doc_type, status, paid_amount,
+                   (SELECT COUNT(*) FROM payments WHERE document_id = documents.id)
+                       AS payment_count
+            FROM documents
+            WHERE id = ?{lock}
+            """,
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Facture introuvable.")
+        invoice = dict(row)
+        if invoice["doc_type"] != "FACTURE":
+            raise InvoiceModificationError("Seules les factures peuvent être modifiées ici.")
+        if invoice["status"] != "Brouillon":
+            raise InvoiceModificationError(
+                "Modification impossible : seules les factures au statut Brouillon sont modifiables."
+            )
+        if int(invoice["payment_count"]) or _decimal(invoice["paid_amount"]) > 0:
+            raise InvoiceModificationError(
+                "Modification impossible : un paiement est déjà enregistré sur cette facture."
+            )
+
+        conn.execute(
+            """
+            UPDATE documents
+            SET customer_id = ?, issue_date = ?, due_date = ?, notes = ?, terms = ?,
+                subtotal = ?, tax_total = ?, total = ?, currency = ?
+            WHERE id = ?
+            """,
+            (
+                customer_id,
+                issue_iso,
+                due_iso,
+                notes.strip(),
+                terms.strip(),
+                subtotal,
+                tax_total,
+                total,
+                currency,
+                document_id,
+            ),
+        )
+        conn.execute("DELETE FROM document_lines WHERE document_id = ?", (document_id,))
+        conn.executemany(
+            """
+            INSERT INTO document_lines
+                (document_id, item_id, description, quantity, unit, unit_price,
+                 discount_rate, vat_rate, line_subtotal, line_tax, line_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    document_id,
+                    line["item_id"],
+                    line["description"],
+                    line["quantity"],
+                    line["unit"],
+                    line["unit_price"],
+                    line["discount_rate"],
+                    line["vat_rate"],
+                    line["line_subtotal"],
+                    line["line_tax"],
+                    line["line_total"],
+                )
+                for line in calculated
+            ],
+        )
+
+
+def archive_invoice(document_id: int) -> None:
+    with connection() as conn:
+        lock = " FOR UPDATE" if conn.backend == "postgres" else ""
+        row = conn.execute(
+            f"""
+            SELECT doc_type, status, paid_amount,
+                   (SELECT COUNT(*) FROM payments WHERE document_id = documents.id)
+                       AS payment_count,
+                   (SELECT COUNT(*) FROM documents linked WHERE linked.source_document_id = documents.id)
+                       AS linked_document_count
+            FROM documents
+            WHERE id = ?{lock}
+            """,
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Facture introuvable.")
+        invoice = dict(row)
+        if invoice["doc_type"] != "FACTURE":
+            raise InvoiceArchiveError("Seules les factures peuvent être retirées ici.")
+        if invoice["status"] == "Annulée":
+            return
+        if int(invoice["payment_count"]) or _decimal(invoice["paid_amount"]) > 0:
+            raise InvoiceArchiveError(
+                "Suppression impossible : cette facture possède un paiement. "
+                "Aucun paiement n'a été modifié ou supprimé."
+            )
+        if int(invoice["linked_document_count"]):
+            raise InvoiceArchiveError(
+                "Suppression impossible : un document est lié à cette facture. "
+                "Aucun document associé n'a été modifié ou supprimé."
+            )
+        conn.execute(
+            "UPDATE documents SET status = 'Annulée' WHERE id = ?",
+            (document_id,),
+        )
+
+
 def update_document_status(document_id: int, status: str) -> None:
     with connection() as conn:
         lock = " FOR UPDATE" if conn.backend == "postgres" else ""
         document = conn.execute(
-            f"SELECT doc_type FROM documents WHERE id = ?{lock}",
+            f"SELECT doc_type, status FROM documents WHERE id = ?{lock}",
             (document_id,),
         ).fetchone()
         if document is None:
             raise ValueError("Document introuvable.")
-        doc_type = document["doc_type"] if conn.backend == "postgres" else document[0]
+        current = dict(document)
+        doc_type = current["doc_type"]
         if status not in STATUS_OPTIONS[doc_type]:
             raise ValueError("Statut invalide.")
+        if (
+            doc_type == "FACTURE"
+            and current["status"] != "Brouillon"
+            and status == "Brouillon"
+        ):
+            raise ValueError(
+                "Une facture qui a quitté le statut Brouillon ne peut pas redevenir modifiable."
+            )
         conn.execute("UPDATE documents SET status = ? WHERE id = ?", (status, document_id))
 
 

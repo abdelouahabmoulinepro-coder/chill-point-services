@@ -56,6 +56,171 @@ class WorkflowTest(unittest.TestCase):
         database.update_settings({"show_prices_on_delivery_note": True})
         self.assertTrue(bool(database.get_settings()["show_prices_on_delivery_note"]))
 
+    def test_customer_update_delete_and_dependency_protection(self):
+        control_id = database.add_customer({"name": "Client témoin"})
+        customer_id = database.add_customer(
+            {
+                "name": "Client fictif initial",
+                "code": "TEST-MODIFY",
+                "email": "initial@example.test",
+            }
+        )
+
+        database.update_customer(
+            customer_id,
+            {
+                "name": "Client fictif modifié",
+                "kind": "Particulier",
+                "contact_name": "Contact test",
+                "email": "modified@example.test",
+                "phone": "0000000000",
+                "address": "Adresse fictive",
+                "tax_id": "ICE-TEST",
+                "code": "TEST-MODIFIED",
+            },
+        )
+        updated = database.get_customer(customer_id)
+        self.assertEqual(updated["id"], customer_id)
+        self.assertEqual(updated["name"], "Client fictif modifié")
+        self.assertEqual(updated["email"], "modified@example.test")
+
+        database.delete_customer(customer_id)
+        self.assertIsNone(database.get_customer(customer_id))
+
+        protected_id = database.add_customer({"name": "Client avec facture"})
+        document_id, _ = database.create_document(
+            doc_type="FACTURE",
+            customer_id=protected_id,
+            issue_date=date(2026, 9, 1),
+            due_date=None,
+            status="Envoyée",
+            currency="MAD",
+            lines=[{"description": "Test dépendance", "quantity": 1, "unit_price": 100}],
+        )
+        database.record_payment(document_id, date(2026, 9, 2), 10, "Test")
+
+        with self.assertRaises(database.CustomerInUseError):
+            database.delete_customer(protected_id)
+
+        self.assertIsNotNone(database.get_customer(protected_id))
+        self.assertEqual(database.get_document(document_id)["customer_id"], protected_id)
+        self.assertEqual(database.get_customer(control_id)["name"], "Client témoin")
+
+    def test_invoice_update_archive_and_protections(self):
+        first_customer = database.add_customer({"name": "Client facture initial"})
+        second_customer = database.add_customer({"name": "Client facture modifié"})
+        invoice_id, invoice_number = database.create_document(
+            doc_type="FACTURE",
+            customer_id=first_customer,
+            issue_date=date(2026, 10, 1),
+            due_date=date(2026, 10, 31),
+            status="Brouillon",
+            currency="MAD",
+            lines=[{"description": "Ligne initiale", "quantity": 1, "unit_price": 100}],
+            notes="Note initiale",
+            terms="Conditions initiales",
+        )
+
+        database.update_invoice(
+            invoice_id,
+            customer_id=second_customer,
+            issue_date=date(2026, 10, 2),
+            due_date=date(2026, 11, 2),
+            currency="EUR",
+            lines=[
+                {
+                    "description": "Prestation modifiée",
+                    "quantity": 2,
+                    "unit": "heure",
+                    "unit_price": 100,
+                    "discount_rate": 10,
+                    "vat_rate": 20,
+                },
+                {
+                    "description": "Produit ajouté",
+                    "quantity": 1,
+                    "unit": "unité",
+                    "unit_price": 50,
+                    "discount_rate": 0,
+                    "vat_rate": 0,
+                },
+            ],
+            notes="Note modifiée",
+            terms="Conditions modifiées",
+        )
+        updated = database.get_document(invoice_id)
+        self.assertEqual(updated["id"], invoice_id)
+        self.assertEqual(updated["number"], invoice_number)
+        self.assertEqual(updated["customer_id"], second_customer)
+        self.assertEqual(updated["issue_date"], "2026-10-02")
+        self.assertEqual(updated["subtotal"], 230.0)
+        self.assertEqual(updated["tax_total"], 36.0)
+        self.assertEqual(updated["total"], 266.0)
+        self.assertEqual(len(updated["lines"]), 2)
+        self.assertTrue(build_document_pdf(updated, database.get_settings()).startswith(b"%PDF"))
+
+        database.archive_invoice(invoice_id)
+        archived = database.get_document(invoice_id)
+        self.assertEqual(archived["status"], "Annulée")
+        self.assertEqual(archived["number"], invoice_number)
+        self.assertEqual(len(archived["lines"]), 2)
+        self.assertNotIn(
+            invoice_id,
+            [row["id"] for row in database.list_documents(include_archived=False)],
+        )
+
+        next_id, next_number = database.create_document(
+            doc_type="FACTURE",
+            customer_id=first_customer,
+            issue_date=date(2026, 10, 3),
+            due_date=None,
+            status="Brouillon",
+            currency="MAD",
+            lines=[{"description": "Facture suivante", "quantity": 1, "unit_price": 10}],
+        )
+        self.assertNotEqual(next_id, invoice_id)
+        self.assertNotEqual(next_number, invoice_number)
+
+        paid_id, _ = database.create_document(
+            doc_type="FACTURE",
+            customer_id=first_customer,
+            issue_date=date(2026, 10, 4),
+            due_date=None,
+            status="Brouillon",
+            currency="MAD",
+            lines=[{"description": "Facture payée", "quantity": 1, "unit_price": 100}],
+        )
+        database.record_payment(paid_id, date(2026, 10, 4), 10, "Test")
+        with self.assertRaises(database.InvoiceModificationError):
+            database.update_invoice(
+                paid_id,
+                customer_id=second_customer,
+                issue_date=date(2026, 10, 5),
+                due_date=None,
+                currency="MAD",
+                lines=[{"description": "Modification refusée", "quantity": 1, "unit_price": 1}],
+            )
+        with self.assertRaises(database.InvoiceArchiveError):
+            database.archive_invoice(paid_id)
+        self.assertEqual(len(database.get_document(paid_id)["payments"]), 1)
+
+        database.update_document_status(next_id, "Envoyée")
+        with self.assertRaises(ValueError):
+            database.update_document_status(next_id, "Brouillon")
+        with self.assertRaises(database.InvoiceModificationError):
+            database.update_invoice(
+                next_id,
+                customer_id=second_customer,
+                issue_date=date(2026, 10, 5),
+                due_date=None,
+                currency="MAD",
+                lines=[{"description": "Modification refusée", "quantity": 1, "unit_price": 1}],
+            )
+        delivery_note_id, _ = database.convert_document(next_id, "BL")
+        with self.assertRaises(database.InvoiceArchiveError):
+            database.archive_invoice(next_id)
+        self.assertEqual(database.get_document(delivery_note_id)["source_document_id"], next_id)
+
     def test_document_conversion_reuses_existing_conversion(self):
         customer_id = database.add_customer({"name": "Client Test"})
         quote_id, _ = database.create_document(

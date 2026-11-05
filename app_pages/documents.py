@@ -4,6 +4,9 @@ import pandas as pd
 import streamlit as st
 
 from core.database import (
+    InvoiceArchiveError,
+    InvoiceModificationError,
+    archive_invoice,
     calculate_lines,
     convert_document,
     create_document,
@@ -13,6 +16,7 @@ from core.database import (
     list_customers,
     list_documents,
     list_items,
+    update_invoice,
     update_document_status,
 )
 from core.formatting import DOCUMENT_LABELS, STATUS_OPTIONS, document_label, french_date, money
@@ -31,6 +35,47 @@ def blank_lines(default_vat: float = 20.0) -> pd.DataFrame:
             "vat_rate": pd.Series([float(default_vat)], dtype="float"),
         }
     )
+
+
+def invoice_lines(lines: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "item_id": line.get("item_id"),
+                "description": line.get("description", ""),
+                "quantity": float(line.get("quantity") or 0),
+                "unit": line.get("unit") or "unité",
+                "unit_price": float(line.get("unit_price") or 0),
+                "discount_rate": float(line.get("discount_rate") or 0),
+                "vat_rate": float(line.get("vat_rate") or 0),
+            }
+            for line in lines
+        ]
+    )
+
+
+def as_date(value, fallback: date) -> date:
+    if isinstance(value, date):
+        return value
+    if value:
+        return date.fromisoformat(str(value)[:10])
+    return fallback
+
+
+def clear_invoice_edit_state(document_id: int) -> None:
+    for prefix in [
+        "invoice_edit_customer",
+        "invoice_edit_issue_date",
+        "invoice_edit_due_date",
+        "invoice_edit_currency",
+        "invoice_edit_notes",
+        "invoice_edit_terms",
+        "invoice_edit_lines_editor",
+    ]:
+        st.session_state.pop(f"{prefix}_{document_id}", None)
+
+
+CURRENCIES = ["EUR", "XOF", "XAF", "USD", "GBP", "MAD", "DZD", "TND", "CDF"]
 
 
 settings = get_settings()
@@ -118,12 +163,21 @@ if mode == "Créer un document":
             st.error(str(error))
 
 else:
+    notice = st.session_state.pop("invoice_notice", "")
+    if notice:
+        st.success(notice, icon=":material/check_circle:")
     with st.container(horizontal=True, vertical_alignment="bottom"):
         search = st.text_input("Rechercher", placeholder="Numéro ou client", icon=":material/search:")
         type_filter = st.selectbox("Type", [None, *DOCUMENT_LABELS], format_func=lambda value: "Tous les types" if value is None else DOCUMENT_LABELS[value])
         statuses = sorted({status for options in STATUS_OPTIONS.values() for status in options})
         status_filter = st.selectbox("Statut", [None, *statuses], format_func=lambda value: value or "Tous les statuts")
-    documents = list_documents(search, type_filter, status_filter)
+        show_archived = st.checkbox("Afficher les factures retirées", value=False)
+    documents = list_documents(
+        search,
+        type_filter,
+        status_filter,
+        include_archived=show_archived or status_filter == "Annulée",
+    )
     if not documents:
         st.info("Aucun document ne correspond à ces critères.", icon=":material/search_off:")
         st.stop()
@@ -167,9 +221,12 @@ else:
         new_status = st.selectbox("Mettre à jour le statut", STATUS_OPTIONS[document["doc_type"]], index=status_index, key=f"status_{document['id']}")
         with st.container(horizontal=True):
             if st.button("Enregistrer le statut", icon=":material/save:"):
-                update_document_status(document["id"], new_status)
-                st.toast("Statut mis à jour", icon=":material/check_circle:")
-                st.rerun()
+                try:
+                    update_document_status(document["id"], new_status)
+                    st.toast("Statut mis à jour", icon=":material/check_circle:")
+                    st.rerun()
+                except ValueError as error:
+                    st.error(str(error), icon=":material/block:")
             st.download_button("Télécharger le PDF", data=pdf_bytes, file_name=f"{document['number']}.pdf", mime="application/pdf", icon=":material/download:")
 
             target = {"DEVIS": "FACTURE", "PROFORMA": "FACTURE", "FACTURE": "BL"}.get(document["doc_type"])
@@ -180,3 +237,207 @@ else:
                     _, number = convert_document(document["id"], target)
                     st.success(f"Le document {number} a été créé.")
                     st.rerun()
+
+        if document["doc_type"] == "FACTURE":
+            invoice_id = int(document["id"])
+            can_edit = (
+                document["status"] == "Brouillon"
+                and not document["payments"]
+                and float(document["paid_amount"]) == 0
+            )
+            edit_column, delete_column = st.columns(2)
+            if edit_column.button(
+                "Modifier",
+                key=f"edit_invoice_{invoice_id}",
+                icon=":material/edit:",
+                disabled=not can_edit,
+                use_container_width=True,
+            ):
+                clear_invoice_edit_state(invoice_id)
+                st.session_state.editing_invoice_id = invoice_id
+                st.session_state.pop("deleting_invoice_id", None)
+                st.rerun()
+            if delete_column.button(
+                "Supprimer",
+                key=f"delete_invoice_{invoice_id}",
+                icon=":material/delete:",
+                use_container_width=True,
+            ):
+                st.session_state.deleting_invoice_id = invoice_id
+                st.session_state.pop("editing_invoice_id", None)
+                st.rerun()
+
+            if not can_edit:
+                st.caption(
+                    "Cette facture n'est plus modifiable : seules les factures Brouillon "
+                    "sans paiement peuvent être modifiées."
+                )
+
+            if st.session_state.get("deleting_invoice_id") == invoice_id:
+                st.warning(
+                    "Confirmez le retrait de cette facture de la liste active. Son numéro, "
+                    "ses lignes et ses traces seront conservés avec le statut Annulée.",
+                    icon=":material/warning:",
+                )
+                confirm_column, cancel_column = st.columns(2)
+                confirm_archive = confirm_column.button(
+                    "Confirmer la suppression",
+                    key=f"confirm_archive_invoice_{invoice_id}",
+                    type="primary",
+                    use_container_width=True,
+                )
+                cancel_archive = cancel_column.button(
+                    "Annuler",
+                    key=f"cancel_archive_invoice_{invoice_id}",
+                    use_container_width=True,
+                )
+                if cancel_archive:
+                    st.session_state.pop("deleting_invoice_id", None)
+                    st.rerun()
+                if confirm_archive:
+                    try:
+                        archive_invoice(invoice_id)
+                        st.session_state.pop("deleting_invoice_id", None)
+                        st.session_state.invoice_notice = (
+                            f"La facture {document['number']} a été retirée de la liste active."
+                        )
+                        st.rerun()
+                    except (InvoiceArchiveError, ValueError) as error:
+                        st.error(str(error), icon=":material/block:")
+
+            if st.session_state.get("editing_invoice_id") == invoice_id:
+                st.divider()
+                st.subheader(f"Modifier la facture {document['number']}")
+                customers = list_customers(active_only=False)
+                customer_map = {
+                    int(customer["id"]): f"{customer['name']} · {customer['code']}"
+                    for customer in customers
+                }
+                customer_ids = list(customer_map)
+                current_customer = int(document["customer_id"])
+                edited_customer = st.selectbox(
+                    "Client",
+                    customer_ids,
+                    index=customer_ids.index(current_customer),
+                    format_func=lambda value: customer_map[value],
+                    key=f"invoice_edit_customer_{invoice_id}",
+                )
+                date_column, due_column = st.columns(2)
+                edited_issue_date = date_column.date_input(
+                    "Date d'émission",
+                    value=as_date(document["issue_date"], date.today()),
+                    key=f"invoice_edit_issue_date_{invoice_id}",
+                )
+                edited_due_date = due_column.date_input(
+                    "Échéance",
+                    value=as_date(
+                        document.get("due_date"),
+                        as_date(document["issue_date"], date.today()) + timedelta(days=30),
+                    ),
+                    key=f"invoice_edit_due_date_{invoice_id}",
+                )
+                edited_currency = st.selectbox(
+                    "Devise",
+                    CURRENCIES,
+                    index=CURRENCIES.index(document["currency"])
+                    if document["currency"] in CURRENCIES
+                    else 0,
+                    key=f"invoice_edit_currency_{invoice_id}",
+                )
+                st.markdown("#### Prestations et produits")
+                edited_invoice_lines = st.data_editor(
+                    invoice_lines(document["lines"]),
+                    key=f"invoice_edit_lines_editor_{invoice_id}",
+                    num_rows="dynamic",
+                    hide_index=True,
+                    column_order=[
+                        "description",
+                        "quantity",
+                        "unit",
+                        "unit_price",
+                        "discount_rate",
+                        "vat_rate",
+                    ],
+                    column_config={
+                        "item_id": None,
+                        "description": st.column_config.TextColumn(
+                            "Description", required=True, width="large"
+                        ),
+                        "quantity": st.column_config.NumberColumn(
+                            "Quantité", min_value=0.01, step=1.0, format="%.2f"
+                        ),
+                        "unit": st.column_config.SelectboxColumn(
+                            "Unité",
+                            options=["unité", "heure", "jour", "forfait", "kg", "m", "m²", "lot"],
+                        ),
+                        "unit_price": st.column_config.NumberColumn(
+                            f"Prix HT ({edited_currency})", min_value=0.0, step=1.0, format="%.2f"
+                        ),
+                        "discount_rate": st.column_config.NumberColumn(
+                            "Remise %", min_value=0.0, max_value=100.0, format="%.1f"
+                        ),
+                        "vat_rate": st.column_config.NumberColumn(
+                            "TVA %", min_value=0.0, max_value=100.0, format="%.1f"
+                        ),
+                    },
+                )
+                _, edited_subtotal, edited_tax, edited_total = calculate_lines(
+                    edited_invoice_lines.to_dict("records")
+                )
+                total_columns = st.columns(3)
+                total_columns[0].metric(
+                    "Total HT", money(edited_subtotal, edited_currency), border=True
+                )
+                total_columns[1].metric(
+                    "TVA", money(edited_tax, edited_currency), border=True
+                )
+                total_columns[2].metric(
+                    "Total TTC", money(edited_total, edited_currency), border=True
+                )
+                edited_notes = st.text_area(
+                    "Notes",
+                    value=str(document.get("notes") or ""),
+                    key=f"invoice_edit_notes_{invoice_id}",
+                )
+                edited_terms = st.text_area(
+                    "Conditions",
+                    value=str(document.get("terms") or ""),
+                    key=f"invoice_edit_terms_{invoice_id}",
+                )
+                save_column, cancel_column = st.columns(2)
+                save_invoice = save_column.button(
+                    "Enregistrer les modifications",
+                    key=f"save_invoice_{invoice_id}",
+                    type="primary",
+                    icon=":material/save:",
+                    use_container_width=True,
+                )
+                cancel_edit = cancel_column.button(
+                    "Annuler",
+                    key=f"cancel_edit_invoice_{invoice_id}",
+                    use_container_width=True,
+                )
+                if cancel_edit:
+                    clear_invoice_edit_state(invoice_id)
+                    st.session_state.pop("editing_invoice_id", None)
+                    st.rerun()
+                if save_invoice:
+                    try:
+                        update_invoice(
+                            invoice_id,
+                            customer_id=int(edited_customer),
+                            issue_date=edited_issue_date,
+                            due_date=edited_due_date,
+                            currency=edited_currency,
+                            lines=edited_invoice_lines.to_dict("records"),
+                            notes=edited_notes,
+                            terms=edited_terms,
+                        )
+                        clear_invoice_edit_state(invoice_id)
+                        st.session_state.pop("editing_invoice_id", None)
+                        st.session_state.invoice_notice = (
+                            f"La facture {document['number']} a été modifiée avec succès."
+                        )
+                        st.rerun()
+                    except (InvoiceModificationError, ValueError) as error:
+                        st.error(str(error), icon=":material/block:")
