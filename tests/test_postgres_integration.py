@@ -16,8 +16,13 @@ import threading
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
+
+import psycopg
+from psycopg.rows import dict_row
 
 from core import database
 
@@ -49,6 +54,64 @@ class PostgresIntegrationTest(unittest.TestCase):
         self.assertTrue(database.is_auth_session_active(fingerprint, now))
         database.revoke_auth_session(fingerprint)
         self.assertFalse(database.is_auth_session_active(fingerprint, now))
+
+    def test_settings_update_and_invoice_use_postgres_types(self):
+        url = database._postgres_url()
+        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        with psycopg.connect(
+            url,
+            sslmode=sslmode,
+            connect_timeout=8,
+            row_factory=dict_row,
+        ) as raw:
+            adapter = database._ConnectionAdapter(raw, "postgres")
+
+            @contextmanager
+            def isolated_connection():
+                yield adapter
+
+            try:
+                with patch("core.database.connection", isolated_connection):
+                    database.update_settings(
+                        {
+                            "name": "Société fictive intégration",
+                            "currency": "MAD",
+                            "default_vat": 20.0,
+                            "show_prices_on_delivery_note": 0,
+                        }
+                    )
+                    saved = database.get_settings()
+                    self.assertEqual(saved["name"], "Société fictive intégration")
+                    self.assertIs(saved["show_prices_on_delivery_note"], False)
+
+                    database.update_settings({"show_prices_on_delivery_note": True})
+                    self.assertIs(
+                        database.get_settings()["show_prices_on_delivery_note"],
+                        True,
+                    )
+
+                    customer_id, _ = self.fake_customer()
+                    document_id, _ = database.create_document(
+                        doc_type="FACTURE",
+                        customer_id=customer_id,
+                        issue_date=date(2095, 1, 10),
+                        due_date=date(2095, 2, 10),
+                        status="Brouillon",
+                        currency=saved["currency"],
+                        lines=[
+                            {
+                                "description": "Prestation fictive paramètres",
+                                "quantity": Decimal("1"),
+                                "unit_price": Decimal("100"),
+                                "vat_rate": saved["default_vat"],
+                            }
+                        ],
+                    )
+                    document = database.get_document(document_id)
+                    self.assertEqual(document["total"], Decimal("120.00"))
+
+            finally:
+                raw.rollback()
 
     def test_workflow_and_new_process_persistence(self):
         customer_id, code = self.fake_customer()

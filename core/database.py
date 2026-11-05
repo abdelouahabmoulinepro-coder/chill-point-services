@@ -515,6 +515,10 @@ def update_settings(values: dict[str, Any]) -> None:
     clean = {key: values[key] for key in allowed if key in values}
     if not clean:
         return
+    if "show_prices_on_delivery_note" in clean:
+        clean["show_prices_on_delivery_note"] = bool(
+            clean["show_prices_on_delivery_note"]
+        )
     assignments = ", ".join(f"{key} = ?" for key in clean)
     with connection() as conn:
         conn.execute(
@@ -1208,7 +1212,7 @@ def apply_reference_data() -> dict[str, int]:
             "currency": "MAD",
             "default_vat": 20,
             "logo_path": "assets/logo-moderne-final.png",
-            "show_prices_on_delivery_note": 1,
+            "show_prices_on_delivery_note": True,
             "document_footer": "Merci pour votre confiance.",
         }
     )

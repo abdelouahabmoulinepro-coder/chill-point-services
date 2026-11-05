@@ -49,6 +49,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(pdf.startswith(b"%PDF"))
         self.assertGreater(len(pdf), 1000)
 
+    def test_company_settings_boolean_is_normalized_for_both_backends(self):
+        database.update_settings({"show_prices_on_delivery_note": 0})
+        self.assertFalse(bool(database.get_settings()["show_prices_on_delivery_note"]))
+
+        database.update_settings({"show_prices_on_delivery_note": True})
+        self.assertTrue(bool(database.get_settings()["show_prices_on_delivery_note"]))
+
     def test_document_conversion_reuses_existing_conversion(self):
         customer_id = database.add_customer({"name": "Client Test"})
         quote_id, _ = database.create_document(

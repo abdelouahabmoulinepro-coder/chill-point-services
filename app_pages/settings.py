@@ -38,7 +38,7 @@ with general:
             st.error("Le nom de la société est obligatoire.")
         else:
             bank_details = "\n".join(part for part in [f"RIB : {rib}" if rib else "", f"Code SWIFT : {swift}" if swift else ""] if part)
-            update_settings({"name": name.strip(), "slogan": slogan, "address": address, "phone": phone, "email": email, "registration": rc, "tax_id": tax_id, "fiscal_id": fiscal_id, "rc": rc, "patente": patente, "cnss": cnss, "rib": rib, "swift": swift, "currency": currency, "default_vat": default_vat, "bank_details": bank_details, "show_prices_on_delivery_note": int(show_prices_on_delivery_note), "document_footer": document_footer})
+            update_settings({"name": name.strip(), "slogan": slogan, "address": address, "phone": phone, "email": email, "registration": rc, "tax_id": tax_id, "fiscal_id": fiscal_id, "rc": rc, "patente": patente, "cnss": cnss, "rib": rib, "swift": swift, "currency": currency, "default_vat": default_vat, "bank_details": bank_details, "show_prices_on_delivery_note": show_prices_on_delivery_note, "document_footer": document_footer})
             st.success("Paramètres enregistrés. Rechargez la page pour actualiser le nom dans le menu.", icon=":material/check_circle:")
 
 with backup:
