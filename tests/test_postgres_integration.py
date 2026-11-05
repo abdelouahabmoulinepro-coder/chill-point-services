@@ -22,9 +22,11 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from core import database
+from core.pdf_export import build_document_pdf
 
 
 @unittest.skipUnless(os.environ.get("RUN_POSTGRES_TESTS") == "1", "PostgreSQL tests not enabled")
@@ -359,6 +361,214 @@ class PostgresIntegrationTest(unittest.TestCase):
                         linked_id,
                     )
             finally:
+                raw.rollback()
+
+    def test_invoice_line_diff_with_production_equivalent_role(self):
+        url = database._postgres_url()
+        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        with psycopg.connect(
+            url,
+            sslmode=sslmode,
+            connect_timeout=8,
+            row_factory=dict_row,
+        ) as raw:
+            adapter = database._ConnectionAdapter(raw, "postgres")
+            role_name = f"cps_runtime_test_{uuid.uuid4().hex[:12]}"
+            role_identifier = sql.Identifier(role_name)
+
+            @contextmanager
+            def transactional_connection():
+                with raw.transaction():
+                    yield adapter
+
+            raw.execute("SELECT 1")  # Keep role, grants, and fictitious data rollbackable.
+            try:
+                with patch("core.database.connection", transactional_connection):
+                    customer_id, _ = self.fake_customer()
+                    invoice_id, invoice_number = database.create_document(
+                        doc_type="FACTURE",
+                        customer_id=customer_id,
+                        issue_date=date(2092, 1, 10),
+                        due_date=date(2092, 2, 10),
+                        status="Envoyée",
+                        currency="MAD",
+                        lines=[
+                            {
+                                "description": "Prestation fictive originale",
+                                "quantity": Decimal("1"),
+                                "unit_price": Decimal("100"),
+                                "vat_rate": Decimal("20"),
+                            }
+                        ],
+                    )
+                    original = database.get_document(invoice_id)
+                    original_line_id = int(original["lines"][0]["id"])
+
+                    raw.execute(
+                        sql.SQL("CREATE ROLE {} NOLOGIN").format(role_identifier)
+                    )
+                    session_role = str(
+                        raw.execute("SELECT session_user AS role_name").fetchone()["role_name"]
+                    )
+                    raw.execute(
+                        sql.SQL("GRANT {} TO {}").format(
+                            role_identifier,
+                            sql.Identifier(session_role),
+                        )
+                    )
+                    raw.execute(
+                        sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(
+                            role_identifier
+                        )
+                    )
+                    raw.execute(
+                        sql.SQL(
+                            "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {}"
+                        ).format(role_identifier)
+                    )
+                    raw.execute(
+                        sql.SQL(
+                            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}"
+                        ).format(role_identifier)
+                    )
+                    raw.execute(
+                        sql.SQL(
+                            "REVOKE UPDATE, DELETE ON TABLE invoice_revisions FROM {}"
+                        ).format(role_identifier)
+                    )
+                    raw.execute(
+                        sql.SQL("SET LOCAL ROLE {}").format(role_identifier)
+                    )
+
+                    self.assertFalse(
+                        raw.execute(
+                            "SELECT has_table_privilege(current_user, "
+                            "'public.document_lines', 'DELETE') AS allowed"
+                        ).fetchone()["allowed"]
+                    )
+                    database.update_invoice(
+                        invoice_id,
+                        customer_id=customer_id,
+                        issue_date=date(2092, 1, 11),
+                        due_date=date(2092, 2, 11),
+                        currency="MAD",
+                        lines=original["lines"],
+                        change_reason="Test fictif changement de date uniquement",
+                    )
+                    date_updated = database.get_document(invoice_id)
+                    self.assertEqual(date_updated["issue_date"], date(2092, 1, 11))
+                    self.assertEqual(int(date_updated["lines"][0]["id"]), original_line_id)
+
+                    raw.execute("RESET ROLE")
+                    raw.execute(
+                        sql.SQL(
+                            "GRANT DELETE ON TABLE public.document_lines TO {}"
+                        ).format(role_identifier)
+                    )
+                    raw.execute(
+                        sql.SQL("SET LOCAL ROLE {}").format(role_identifier)
+                    )
+                    expected_privileges = {
+                        "documents": {"SELECT": True, "INSERT": True, "UPDATE": True, "DELETE": False},
+                        "document_lines": {"SELECT": True, "INSERT": True, "UPDATE": True, "DELETE": True},
+                        "payments": {"SELECT": True, "INSERT": True, "UPDATE": True, "DELETE": False},
+                        "invoice_revisions": {"SELECT": True, "INSERT": True, "UPDATE": False, "DELETE": False},
+                    }
+                    for table, privileges in expected_privileges.items():
+                        for privilege, expected in privileges.items():
+                            actual = raw.execute(
+                                "SELECT has_table_privilege(current_user, %s, %s) AS allowed",
+                                (f"public.{table}", privilege),
+                            ).fetchone()["allowed"]
+                            self.assertEqual(actual, expected, f"{table}.{privilege}")
+
+                    database.update_invoice(
+                        invoice_id,
+                        customer_id=customer_id,
+                        issue_date=date(2092, 1, 12),
+                        due_date=date(2092, 2, 12),
+                        currency="MAD",
+                        lines=[
+                            *date_updated["lines"],
+                            {
+                                "description": "Prestation fictive ajoutée",
+                                "quantity": Decimal("2"),
+                                "unit_price": Decimal("50"),
+                                "discount_rate": Decimal("10"),
+                                "vat_rate": Decimal("20"),
+                            },
+                        ],
+                        change_reason="Test fictif ajout de prestation",
+                    )
+                    with_added_line = database.get_document(invoice_id)
+                    self.assertEqual(len(with_added_line["lines"]), 2)
+                    self.assertEqual(int(with_added_line["lines"][0]["id"]), original_line_id)
+                    added_line = with_added_line["lines"][1]
+
+                    database.update_invoice(
+                        invoice_id,
+                        customer_id=customer_id,
+                        issue_date=date(2092, 1, 13),
+                        due_date=date(2092, 2, 13),
+                        currency="MAD",
+                        lines=[
+                            {
+                                **added_line,
+                                "quantity": Decimal("3"),
+                                "unit_price": Decimal("80"),
+                                "discount_rate": Decimal("25"),
+                                "vat_rate": Decimal("20"),
+                            }
+                        ],
+                        change_reason="Test fictif retrait et recalcul",
+                    )
+                    reduced = database.get_document(invoice_id)
+                    self.assertEqual((reduced["id"], reduced["number"]), (invoice_id, invoice_number))
+                    self.assertEqual(len(reduced["lines"]), 1)
+                    self.assertEqual(reduced["subtotal"], Decimal("180.00"))
+                    self.assertEqual(reduced["tax_total"], Decimal("36.00"))
+                    self.assertEqual(reduced["total"], Decimal("216.00"))
+                    revisions_before_failure = database.list_invoice_revisions(invoice_id)
+                    self.assertEqual(len(revisions_before_failure), 3)
+                    for revision in revisions_before_failure:
+                        self.assertTrue(
+                            database.get_invoice_revision_pdf(
+                                int(revision["id"]), invoice_id
+                            ).startswith(b"%PDF")
+                        )
+                    self.assertTrue(
+                        build_document_pdf(reduced, database.get_settings()).startswith(b"%PDF")
+                    )
+
+                    with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+                        database.update_invoice(
+                            invoice_id,
+                            customer_id=customer_id,
+                            issue_date=date(2092, 1, 14),
+                            due_date=date(2092, 2, 14),
+                            currency="MAD",
+                            lines=[
+                                *reduced["lines"],
+                                {
+                                    "item_id": 999999999,
+                                    "description": "Insertion fictive invalide",
+                                    "quantity": 1,
+                                    "unit_price": 1,
+                                },
+                            ],
+                            change_reason="Test fictif rollback intégral",
+                        )
+                    after_failure = database.get_document(invoice_id)
+                    self.assertEqual(after_failure, reduced)
+                    self.assertEqual(
+                        len(database.list_invoice_revisions(invoice_id)),
+                        len(revisions_before_failure),
+                    )
+            finally:
+                try:
+                    raw.execute("RESET ROLE")
+                except psycopg.Error:
+                    pass
                 raw.rollback()
 
     def test_workflow_and_new_process_persistence(self):

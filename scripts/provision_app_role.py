@@ -95,6 +95,7 @@ def main() -> None:
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(role_identifier))
             conn.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(role_identifier))
             conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {}").format(role_identifier))
+            conn.execute(sql.SQL("GRANT DELETE ON TABLE public.document_lines TO {}").format(role_identifier))
             conn.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}").format(role_identifier))
             conn.execute(sql.SQL(
                 "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO {}"

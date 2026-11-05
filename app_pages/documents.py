@@ -43,6 +43,7 @@ def invoice_lines(lines: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {
+                "id": line.get("id"),
                 "item_id": line.get("item_id"),
                 "description": line.get("description", ""),
                 "quantity": float(line.get("quantity") or 0),
@@ -368,6 +369,7 @@ else:
                         "vat_rate",
                     ],
                     column_config={
+                        "id": None,
                         "item_id": None,
                         "description": st.column_config.TextColumn(
                             "Description", required=True, width="large"

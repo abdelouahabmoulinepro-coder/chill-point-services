@@ -31,7 +31,7 @@ from core.formatting import DOCUMENT_PATTERNS, STATUS_OPTIONS
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "gestion.db"
-POSTGRES_SCHEMA_VERSION = 3
+POSTGRES_SCHEMA_VERSION = 4
 LOGGER = logging.getLogger(__name__)
 _ACTIVE_POOLS: set[Any] = set()
 
@@ -891,7 +891,8 @@ def calculate_lines(
         line_total = line_subtotal + line_tax
         calculated.append(
             {
-                "item_id": line.get("item_id") or None,
+                "id": _optional_line_id(line.get("id")),
+                "item_id": _optional_line_id(line.get("item_id")),
                 "description": description,
                 "quantity": quantity,
                 "unit": str(line.get("unit") or "unité"),
@@ -906,6 +907,90 @@ def calculate_lines(
         subtotal += line_subtotal
         tax_total += line_tax
     return calculated, subtotal, tax_total, subtotal + tax_total
+
+
+def _optional_line_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.casefold() in {"nan", "none", "<na>"}:
+        return None
+    try:
+        decimal_value = Decimal(text)
+        line_id = int(decimal_value)
+    except (ValueError, TypeError, ArithmeticError) as error:
+        raise ValueError("Identifiant de ligne de facture invalide.") from error
+    if line_id <= 0 or decimal_value != line_id:
+        raise ValueError("Identifiant de ligne de facture invalide.")
+    return line_id
+
+
+def _line_values(line: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        line.get("item_id") or None,
+        str(line.get("description") or ""),
+        _decimal(line.get("quantity")),
+        str(line.get("unit") or "unité"),
+        _decimal(line.get("unit_price")),
+        _decimal(line.get("discount_rate")),
+        _decimal(line.get("vat_rate")),
+        _decimal(line.get("line_subtotal")),
+        _decimal(line.get("line_tax")),
+        _decimal(line.get("line_total")),
+    )
+
+
+def _sync_postgres_document_lines(
+    conn: _ConnectionAdapter,
+    document_id: int,
+    previous_lines: Iterable[Mapping[str, Any]],
+    calculated: Iterable[Mapping[str, Any]],
+) -> None:
+    existing = {int(line["id"]): line for line in previous_lines}
+    submitted_ids: set[int] = set()
+    new_lines: list[Mapping[str, Any]] = []
+
+    for line in calculated:
+        line_id = line.get("id")
+        if line_id is None:
+            new_lines.append(line)
+            continue
+        line_id = int(line_id)
+        if line_id not in existing:
+            raise DatabaseIntegrityError(
+                "Une ligne ne correspond pas à la facture en cours de modification."
+            )
+        if line_id in submitted_ids:
+            raise DatabaseIntegrityError("Une ligne de facture est présente plusieurs fois.")
+        submitted_ids.add(line_id)
+        if _line_values(existing[line_id]) != _line_values(line):
+            conn.execute(
+                """
+                UPDATE document_lines
+                SET item_id = ?, description = ?, quantity = ?, unit = ?, unit_price = ?,
+                    discount_rate = ?, vat_rate = ?, line_subtotal = ?, line_tax = ?,
+                    line_total = ?
+                WHERE id = ? AND document_id = ?
+                """,
+                (*_line_values(line), line_id, document_id),
+            )
+
+    removed_ids = sorted(set(existing) - submitted_ids)
+    if removed_ids:
+        conn.executemany(
+            "DELETE FROM document_lines WHERE id = ? AND document_id = ?",
+            [(line_id, document_id) for line_id in removed_ids],
+        )
+    if new_lines:
+        conn.executemany(
+            """
+            INSERT INTO document_lines
+                (document_id, item_id, description, quantity, unit, unit_price,
+                 discount_rate, vat_rate, line_subtotal, line_tax, line_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [(document_id, *_line_values(line)) for line in new_lines],
+        )
 
 
 def create_document(
@@ -1194,31 +1279,24 @@ def update_invoice(
                 document_id,
             ),
         )
-        conn.execute("DELETE FROM document_lines WHERE document_id = ?", (document_id,))
-        conn.executemany(
-            """
-            INSERT INTO document_lines
-                (document_id, item_id, description, quantity, unit, unit_price,
-                 discount_rate, vat_rate, line_subtotal, line_tax, line_total)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    document_id,
-                    line["item_id"],
-                    line["description"],
-                    line["quantity"],
-                    line["unit"],
-                    line["unit_price"],
-                    line["discount_rate"],
-                    line["vat_rate"],
-                    line["line_subtotal"],
-                    line["line_tax"],
-                    line["line_total"],
-                )
-                for line in calculated
-            ],
-        )
+        if conn.backend == "postgres":
+            _sync_postgres_document_lines(
+                conn,
+                document_id,
+                previous_document["lines"],
+                calculated,
+            )
+        else:
+            conn.execute("DELETE FROM document_lines WHERE document_id = ?", (document_id,))
+            conn.executemany(
+                """
+                INSERT INTO document_lines
+                    (document_id, item_id, description, quantity, unit, unit_price,
+                     discount_rate, vat_rate, line_subtotal, line_tax, line_total)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [(document_id, *_line_values(line)) for line in calculated],
+            )
 
 
 def list_invoice_revisions(document_id: int) -> list[dict[str, Any]]:

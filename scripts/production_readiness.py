@@ -89,6 +89,18 @@ def main() -> None:
             "SELECT has_table_privilege(current_user, 'public.invoice_revisions', 'INSERT')"
         ).fetchone()[0]:
             raise RuntimeError("Privilège INSERT absent pour invoice_revisions.")
+        if not conn.execute(
+            "SELECT has_table_privilege(current_user, 'public.document_lines', 'DELETE')"
+        ).fetchone()[0]:
+            raise RuntimeError("Privilège DELETE absent pour document_lines.")
+        for protected_table in ("documents", "payments", "invoice_revisions"):
+            if conn.execute(
+                "SELECT has_table_privilege(current_user, %s, 'DELETE')",
+                (f"public.{protected_table}",),
+            ).fetchone()[0]:
+                raise RuntimeError(
+                    f"Privilège DELETE interdit sur {protected_table}."
+                )
         for forbidden in ("UPDATE", "DELETE"):
             if conn.execute(
                 "SELECT has_table_privilege(current_user, 'public.invoice_revisions', %s)",
