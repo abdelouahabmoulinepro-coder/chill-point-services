@@ -1,0 +1,19 @@
+[Unit]
+Description=Chill Point Services — Sauvegarde PostgreSQL chiffrée et réplication externe
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/chill-point-services
+EnvironmentFile=/etc/chill-point/backup.env
+ExecStart=/opt/chill-point-services/.venv/bin/python /opt/chill-point-services/scripts/backup_postgres.py \
+    --secrets-file /etc/chill-point/secrets.backup.toml \
+    --output-dir /var/backups/chill-point \
+    --verify-restore \
+    --encrypt \
+    --passphrase-file /etc/chill-point/backup.passphrase \
+    --prune
+
+[Install]
+WantedBy=multi-user.target

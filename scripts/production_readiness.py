@@ -11,7 +11,7 @@ import psycopg
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from core.database import POSTGRES_SCHEMA_VERSION
+from core.database import POSTGRES_SCHEMA_VERSION, resolve_sslmode
 from scripts.config_loader import load_database_config
 
 
@@ -36,7 +36,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     config = load_database_config(args.secrets_file)
-    sslmode = "verify-full" if "sslmode=verify-full" in config.url.lower() else "require"
+    sslmode = resolve_sslmode(config.url)
     with psycopg.connect(config.url, sslmode=sslmode, connect_timeout=8) as conn:
         role = conn.execute(
             "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user"

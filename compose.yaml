@@ -1,12 +1,52 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chill_point}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}
+    volumes:
+      - chill-point-pgdata:/var/lib/postgresql/data
+    networks:
+      - chill_point_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-chill_point}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   gestion-commerciale:
     build: .
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     volumes:
       - chill-point-data:/app/data
       - ./.streamlit/secrets.toml:/app/.streamlit/secrets.toml:ro
+    networks:
+      - chill_point_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  chill_point_internal:
+    driver: bridge
 
 volumes:
+  chill-point-pgdata:
+    name: chill-point-pgdata
   chill-point-data:
+    name: chill-point-data

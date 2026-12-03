@@ -10,7 +10,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+import ipaddress
 
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
@@ -80,19 +81,62 @@ def _secret_database_section() -> Mapping[str, Any]:
     return section if isinstance(section, Mapping) else {}
 
 
+def is_local_postgres_host(host: str) -> bool:
+    """Return True only for loopback, RFC1918 private, or internal service hosts."""
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    if normalized in {"localhost", "postgres", "db"} or normalized.endswith((".local", ".internal")):
+        return True
+    if "." not in normalized:
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private
+
+
+def resolve_sslmode(url: str) -> str:
+    """Enforce TLS for remote PostgreSQL hosts while allowing explicit local Docker overrides."""
+    parsed = urlsplit(url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    raw_sslmodes = [value.strip().lower() for value in query.get("sslmode", []) if value.strip()]
+    if not raw_sslmodes:
+        return "require"
+    if len(set(raw_sslmodes)) > 1:
+        raise DatabaseConfigurationError("Paramètres sslmode PostgreSQL contradictoires.")
+    sslmode = raw_sslmodes[-1]
+    if sslmode in {"require", "verify-ca", "verify-full"}:
+        return sslmode
+    if sslmode in {"disable", "allow", "prefer"}:
+        if is_local_postgres_host(parsed.hostname or ""):
+            return sslmode
+        raise DatabaseConfigurationError(
+            "Le mode TLS (sslmode=require minimum) est obligatoire pour une base PostgreSQL distante."
+        )
+    raise DatabaseConfigurationError("Paramètre sslmode PostgreSQL invalide.")
+
+
 def get_backend_name() -> str:
-    section = _secret_database_section()
-    backend = os.environ.get("DB_BACKEND", str(section.get("backend", "sqlite"))).strip().lower()
+    env_backend = os.environ.get("DB_BACKEND")
+    if env_backend is not None and env_backend.strip():
+        backend = env_backend.strip().lower()
+    else:
+        section = _secret_database_section()
+        backend = str(section.get("backend", "sqlite")).strip().lower()
     if backend not in {"sqlite", "postgres"}:
         raise DatabaseConfigurationError("DB_BACKEND doit valoir 'sqlite' ou 'postgres'.")
     return backend
 
 
 def _postgres_url() -> str:
-    section = _secret_database_section()
-    url = os.environ.get("DATABASE_URL", str(section.get("url", ""))).strip()
-    expected_project_ref = os.environ.get(
-        "DB_PROJECT_REF", str(section.get("project_ref", ""))
+    env_url = os.environ.get("DATABASE_URL")
+    env_ref = os.environ.get("DB_PROJECT_REF")
+    section = {} if (env_url is not None and env_ref is not None) else _secret_database_section()
+    url = (env_url if env_url is not None else str(section.get("url", ""))).strip()
+    expected_project_ref = (
+        env_ref if env_ref is not None else str(section.get("project_ref", ""))
     ).strip()
     if url:
         if "://" not in url:
@@ -102,6 +146,7 @@ def _postgres_url() -> str:
             raise DatabaseConfigurationError(
                 "L'URI PostgreSQL contient un caractère réservé non encodé dans les identifiants."
             )
+        resolve_sslmode(url)
         if expected_project_ref:
             parsed = urlsplit(url)
             username = unquote(parsed.username or "")
@@ -122,7 +167,7 @@ def _postgres_pool(url: str):
         raise DatabaseConfigurationError(
             "Le pilote PostgreSQL n'est pas installé. Installez les dépendances du projet."
         )
-    sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+    sslmode = resolve_sslmode(url)
     pool = ConnectionPool(
         conninfo=url,
         min_size=0,

@@ -20,7 +20,7 @@ import psycopg
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from core.database import _postgres_url, get_backend_name, init_db
+from core.database import _postgres_url, get_backend_name, init_db, resolve_sslmode
 
 
 TABLES = (
@@ -174,7 +174,7 @@ def migrate(source_path: Path, execute: bool) -> None:
             raise RuntimeError("La destination PostgreSQL n'est pas configurée.")
         init_db()
         url = _postgres_url()
-        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        sslmode = resolve_sslmode(url)
         with psycopg.connect(url, autocommit=False, sslmode=sslmode, connect_timeout=8) as target:
             with target.transaction():
                 target.execute(

@@ -2,9 +2,17 @@
 __pycache__/
 *.py[cod]
 .git/
+.gitignore
 .streamlit/secrets.toml
+.streamlit/secrets.*.toml
+.streamlit/*.passphrase
 data/*.db
 data/*.db-shm
 data/*.db-wal
+backups/
 output/
 tmp/
+.test-tmp/
+.env
+.env.*
+!.env.example

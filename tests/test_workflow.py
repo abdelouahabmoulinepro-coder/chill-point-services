@@ -13,6 +13,8 @@ from core.pdf_export import build_document_pdf
 
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
+        self.secrets_patch = patch("core.database._secret_database_section", return_value={})
+        self.secrets_patch.start()
         self.backend_patch = patch.dict("os.environ", {"DB_BACKEND": "sqlite"})
         self.backend_patch.start()
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -25,6 +27,7 @@ class WorkflowTest(unittest.TestCase):
         database.DATA_DIR, database.DB_PATH = self.old_data_dir, self.old_db_path
         self.temp_dir.cleanup()
         self.backend_patch.stop()
+        self.secrets_patch.stop()
 
     def test_complete_sales_workflow(self):
         customer_id = database.add_customer({"name": "Client Test"})
@@ -362,6 +365,12 @@ class WorkflowTest(unittest.TestCase):
 
 
 class BackendSelectionTest(unittest.TestCase):
+    def setUp(self):
+        self.secrets_patch = patch("core.database._secret_database_section", return_value={})
+        self.secrets_patch.start()
+
+    def tearDown(self):
+        self.secrets_patch.stop()
     def test_postgres_uri_rejects_unescaped_reserved_characters(self):
         malformed = "postgresql://role:password@part@pooler.example.test:5432/postgres"
         with patch.dict(
@@ -402,6 +411,33 @@ class BackendSelectionTest(unittest.TestCase):
                 self.assertFalse(database.DB_PATH.exists())
             finally:
                 database.DATA_DIR, database.DB_PATH = old_data_dir, old_db_path
+
+    def test_sslmode_is_strict_for_remote_hosts_and_configurable_for_local_docker(self):
+        self.assertEqual(
+            database.resolve_sslmode("postgresql://user:pass@pooler.supabase.com:5432/postgres"),
+            "require",
+        )
+        self.assertEqual(
+            database.resolve_sslmode(
+                "postgresql://user:pass@pooler.supabase.com:5432/postgres?sslmode=verify-full"
+            ),
+            "verify-full",
+        )
+        with self.assertRaises(database.DatabaseConfigurationError):
+            database.resolve_sslmode(
+                "postgresql://user:pass@db.example.com:5432/postgres?sslmode=disable"
+            )
+        for local_host in ("postgres", "localhost", "127.0.0.1", "172.18.0.2", "[::1]"):
+            self.assertEqual(
+                database.resolve_sslmode(
+                    f"postgresql://user:pass@{local_host}:5432/chill_point?sslmode=disable"
+                ),
+                "disable",
+            )
+            self.assertEqual(
+                database.resolve_sslmode(f"postgresql://user:pass@{local_host}:5432/chill_point"),
+                "require",
+            )
 
 
 if __name__ == "__main__":

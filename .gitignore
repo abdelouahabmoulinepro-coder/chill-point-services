@@ -9,4 +9,8 @@ data/*.db-shm
 data/*.db-wal
 output/
 tmp/
+.test-tmp/
 backups/
+.env
+.env.*
+!.env.example

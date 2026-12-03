@@ -12,7 +12,7 @@ import psycopg
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from core.database import DatabaseConfigurationError, _postgres_url, get_backend_name
+from core.database import DatabaseConfigurationError, _postgres_url, get_backend_name, resolve_sslmode
 from scripts.config_loader import load_database_config
 
 
@@ -49,7 +49,7 @@ def main() -> None:
             raise DatabaseConfigurationError(
                 "Renseignez [database].url dans .streamlit/secrets.toml."
             )
-    sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+    sslmode = resolve_sslmode(url)
     with psycopg.connect(
         url,
         autocommit=False,

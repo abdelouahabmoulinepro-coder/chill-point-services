@@ -1,7 +1,9 @@
+import tempfile
 import unittest
 from pathlib import Path
 
-from core.database import POSTGRES_SCHEMA_VERSION
+from core.database import DatabaseConfigurationError, POSTGRES_SCHEMA_VERSION
+from scripts.config_loader import load_database_config
 from scripts.migrate_postgres import migration_files
 
 
@@ -44,32 +46,85 @@ class MigrationDefinitionTest(unittest.TestCase):
 
     def test_readiness_check_tracks_current_schema_and_auth_privileges(self):
         self.assertEqual(POSTGRES_SCHEMA_VERSION, 4)
-        source = (Path(__file__).parent.parent / "scripts" / "production_readiness.py").read_text(
-            encoding="utf-8"
-        )
+        root = Path(__file__).parent.parent
+        source = (root / "scripts" / "production_readiness.py").read_text(encoding="utf-8")
         self.assertIn("version != POSTGRES_SCHEMA_VERSION", source)
         self.assertIn('"auth_sessions"', source)
-        self.assertIn('(\"INSERT\", \"UPDATE\")', source)
+        self.assertIn('("INSERT", "UPDATE")', source)
         self.assertIn("args.require_empty_business_data", source)
 
-        backup_source = (
-            Path(__file__).parent.parent / "scripts" / "backup_postgres.py"
-        ).read_text(encoding="utf-8")
+        backup_source = (root / "scripts" / "backup_postgres.py").read_text(encoding="utf-8")
         self.assertIn("str(POSTGRES_SCHEMA_VERSION)", backup_source)
 
-        provision_source = (
-            Path(__file__).parent.parent / "scripts" / "provision_app_role.py"
-        ).read_text(encoding="utf-8")
+        provision_source = (root / "scripts" / "provision_app_role.py").read_text(encoding="utf-8")
         self.assertIn("if any(existing_role)", provision_source)
-        self.assertIn('ALTER ROLE {} WITH LOGIN PASSWORD {}', provision_source)
+        self.assertIn("ALTER ROLE {} WITH LOGIN PASSWORD {}", provision_source)
+        self.assertIn("GRANT DELETE ON TABLE public.document_lines TO {}", provision_source)
         self.assertIn(
-            "GRANT DELETE ON TABLE public.document_lines TO {}",
+            "REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.invoice_revisions FROM {}",
             provision_source,
         )
         self.assertNotIn("GRANT DELETE ON ALL TABLES", provision_source)
         self.assertNotIn(
-            'ALTER ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER', provision_source
+            "ALTER ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER", provision_source
         )
+
+        check_source = (root / "scripts" / "check_postgres.py").read_text(encoding="utf-8")
+        self.assertIn("int(marker) != POSTGRES_SCHEMA_VERSION", check_source)
+
+    def test_config_loader_supports_standalone_postgres_and_keeps_supabase_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            standalone = root / "standalone.toml"
+            standalone.write_text(
+                '[database]\nbackend = "postgres"\nproject_ref = ""\n'
+                'url = "postgresql://postgres:secret@postgres:5432/chill_point?sslmode=disable"\n',
+                encoding="utf-8",
+            )
+            cfg = load_database_config(standalone)
+            self.assertEqual(cfg.project_ref, "")
+            self.assertEqual(cfg.sslmode, "disable")
+
+            remote_downgraded = root / "remote_downgraded.toml"
+            remote_downgraded.write_text(
+                '[database]\nbackend = "postgres"\nproject_ref = ""\n'
+                'url = "postgresql://postgres:secret@db.example.com:5432/chill_point?sslmode=disable"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(DatabaseConfigurationError):
+                load_database_config(remote_downgraded)
+
+            supabase_missing_ref = root / "supabase_missing_ref.toml"
+            supabase_missing_ref.write_text(
+                '[database]\nbackend = "postgres"\nproject_ref = ""\n'
+                'url = "postgresql://postgres.ref:secret@pooler.supabase.com:5432/postgres"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                load_database_config(supabase_missing_ref)
+
+            supabase_ok = root / "supabase_ok.toml"
+            supabase_ok.write_text(
+                '[database]\nbackend = "postgres"\nproject_ref = "myref"\n'
+                'url = "postgresql://chill_point_app.myref:secret@aws-0.pooler.supabase.com:5432/postgres"\n',
+                encoding="utf-8",
+            )
+            sb_cfg = load_database_config(supabase_ok)
+            self.assertEqual(sb_cfg.project_ref, "myref")
+            self.assertEqual(sb_cfg.sslmode, "require")
+
+    def test_dockerignore_excludes_all_secrets_backups_and_env_files(self):
+        dockerignore = (Path(__file__).parent.parent / ".dockerignore").read_text(encoding="utf-8")
+        for expected in (
+            ".streamlit/secrets.toml",
+            ".streamlit/secrets.*.toml",
+            ".streamlit/*.passphrase",
+            "backups/",
+            ".env",
+            ".env.*",
+        ):
+            self.assertIn(expected, dockerignore)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ from core import database
 
 class AuthSessionRegistryTest(unittest.TestCase):
     def setUp(self):
+        self.secrets_patch = patch("core.database._secret_database_section", return_value={})
+        self.secrets_patch.start()
         self.backend_patch = patch.dict(os.environ, {"DB_BACKEND": "sqlite"})
         self.backend_patch.start()
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -22,6 +24,7 @@ class AuthSessionRegistryTest(unittest.TestCase):
         database.DATA_DIR, database.DB_PATH = self.old_data_dir, self.old_db_path
         self.temp_dir.cleanup()
         self.backend_patch.stop()
+        self.secrets_patch.stop()
 
     def test_active_session_is_revoked_and_cannot_be_replayed(self):
         now = datetime.now(timezone.utc).replace(microsecond=0)

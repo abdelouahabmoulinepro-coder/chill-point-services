@@ -17,6 +17,7 @@ from psycopg import sql
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
+from core.database import resolve_sslmode
 from scripts.config_loader import load_database_config
 
 
@@ -57,7 +58,7 @@ def main() -> None:
         raise RuntimeError("Nom de rôle applicatif invalide.")
     config = load_database_config(args.admin_secrets)
     password = secrets.token_urlsafe(36)
-    sslmode = "verify-full" if "sslmode=verify-full" in config.url.lower() else "require"
+    sslmode = resolve_sslmode(config.url)
     with psycopg.connect(config.url, autocommit=False, sslmode=sslmode, connect_timeout=8) as conn:
         database_name = conn.info.dbname
         with conn.transaction():
@@ -96,6 +97,14 @@ def main() -> None:
             conn.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(role_identifier))
             conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {}").format(role_identifier))
             conn.execute(sql.SQL("GRANT DELETE ON TABLE public.document_lines TO {}").format(role_identifier))
+            has_invoice_revisions = conn.execute(
+                "SELECT to_regclass('public.invoice_revisions') IS NOT NULL"
+            ).fetchone()[0]
+            if has_invoice_revisions:
+                conn.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE public.invoice_revisions TO {}").format(role_identifier))
+                conn.execute(sql.SQL(
+                    "REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.invoice_revisions FROM {}"
+                ).format(role_identifier))
             conn.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}").format(role_identifier))
             conn.execute(sql.SQL(
                 "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO {}"
@@ -105,10 +114,10 @@ def main() -> None:
             ).format(role_identifier))
 
     parsed = urlsplit(config.url)
-    runtime_username = f"{args.role}.{config.project_ref}"
+    runtime_username = f"{args.role}.{config.project_ref}" if config.project_ref else args.role
     host = parsed.hostname or ""
     port = f":{parsed.port}" if parsed.port else ""
-    netloc = f"{quote(runtime_username, safe='.') }:{quote(password, safe='')}@{host}{port}"
+    netloc = f"{quote(runtime_username, safe='.')}:{quote(password, safe='')}@{host}{port}"
     runtime_url = urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
     write_runtime_secrets(args.runtime_secrets, runtime_url, config.project_ref)
     print("Rôle applicatif limité configuré; secret runtime écrit sans affichage des identifiants.")
