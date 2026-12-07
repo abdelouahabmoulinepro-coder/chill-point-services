@@ -110,6 +110,24 @@ customers_page = st.Page(
     icon=":material/groups:",
     url_path="customers",
 )
+suppliers_page = st.Page(
+    "app_pages/suppliers.py",
+    title="Fournisseurs",
+    icon=":material/factory:",
+    url_path="suppliers",
+)
+purchases_page = st.Page(
+    "app_pages/purchases.py",
+    title="Achats",
+    icon=":material/shopping_cart:",
+    url_path="purchases",
+)
+archives_page = st.Page(
+    "app_pages/archives.py",
+    title="Archives",
+    icon=":material/archive:",
+    url_path="archives",
+)
 catalog_page = st.Page(
     "app_pages/catalog.py",
     title="Catalogue",
@@ -131,6 +149,9 @@ navigation = st.navigation(
         documents_page,
         payments_page,
         customers_page,
+        suppliers_page,
+        purchases_page,
+        archives_page,
         catalog_page,
         settings_page,
     ],
@@ -158,9 +179,13 @@ else:
         st.caption("VENTES")
         st.page_link(documents_page, label="Documents", icon=":material/description:")
         st.page_link(payments_page, label="Paiements", icon=":material/payments:")
+        st.page_link(purchases_page, label="Achats", icon=":material/shopping_cart:")
         st.caption("DONNÉES")
         st.page_link(customers_page, label="Clients", icon=":material/groups:")
+        st.page_link(suppliers_page, label="Fournisseurs", icon=":material/factory:")
         st.page_link(catalog_page, label="Catalogue", icon=":material/inventory_2:")
+        st.caption("ARCHIVAGE")
+        st.page_link(archives_page, label="Archives", icon=":material/archive:")
         st.caption("ADMINISTRATION")
         st.page_link(settings_page, label="Paramètres", icon=":material/settings:")
 
@@ -175,7 +200,7 @@ else:
                     icon=":material/warning:",
                 )
             st.rerun()
-        st.caption(f"Devise : {settings['currency']} · Version 1.2")
+        st.caption(f"Devise : {settings['currency']} · Version 1.3")
 
     st.title(f"{navigation.icon} {navigation.title}")
     navigation.run()

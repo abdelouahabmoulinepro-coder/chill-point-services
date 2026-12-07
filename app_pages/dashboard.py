@@ -3,7 +3,7 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from core.database import dashboard_data, get_settings, list_documents
+from core.database import dashboard_data, get_settings, list_documents, supplier_dashboard_data
 from core.formatting import DOCUMENT_LABELS, french_date, money
 
 
@@ -30,12 +30,21 @@ else:
     start = None
 
 metrics = dashboard_data(start, today)
+supplier_metrics = supplier_dashboard_data()
 
 with st.container(horizontal=True):
     st.metric("Chiffre d'affaires facturé", money(metrics["invoiced"], currency), border=True)
     st.metric("Montant encaissé", money(metrics["collected"], currency), border=True)
     st.metric("Reste à encaisser", money(metrics["outstanding"], currency), border=True)
     st.metric("Devis en cours", money(metrics["pipeline"], currency), f"{metrics['quote_count']} document(s)", border=True)
+
+st.subheader("Achats et fournisseurs")
+with st.container(horizontal=True):
+    st.metric("Total des achats", money(supplier_metrics["purchase_total"], currency), border=True)
+    st.metric("Montants réglés", money(supplier_metrics["paid_total"], currency), border=True)
+    st.metric("Dettes fournisseurs", money(supplier_metrics["debt_total"], currency), border=True)
+    st.metric("En retard", money(supplier_metrics["overdue_total"], currency), border=True)
+    st.metric("Échéances à 30 jours", money(supplier_metrics["upcoming_total"], currency), border=True)
 
 left, right = st.columns([1.5, 1], gap="medium")
 with left:

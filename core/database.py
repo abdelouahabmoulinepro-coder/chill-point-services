@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import parse_qs, unquote, urlsplit
 import ipaddress
+import mimetypes
+import uuid
 
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
@@ -32,7 +34,7 @@ from core.formatting import DOCUMENT_PATTERNS, STATUS_OPTIONS
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "gestion.db"
-POSTGRES_SCHEMA_VERSION = 4
+POSTGRES_SCHEMA_VERSION = 5
 LOGGER = logging.getLogger(__name__)
 _ACTIVE_POOLS: set[Any] = set()
 
@@ -70,6 +72,10 @@ class InvoiceModificationError(DatabaseIntegrityError):
 
 
 class InvoiceArchiveError(DatabaseIntegrityError):
+    pass
+
+
+class SupplierInUseError(DatabaseIntegrityError):
     pass
 
 
@@ -253,7 +259,10 @@ def _now() -> str:
 
 
 def _decimal(value: Any) -> Decimal:
-    return Decimal(str(value or 0))
+    text = str(value if value is not None else "").strip()
+    if not text or text.casefold() in {"nan", "none", "<na>"}:
+        return Decimal("0")
+    return Decimal(text)
 
 
 def _round(value: Decimal) -> Decimal:
@@ -394,6 +403,7 @@ def init_db() -> None:
                 total REAL NOT NULL DEFAULT 0,
                 paid_amount REAL NOT NULL DEFAULT 0,
                 currency TEXT NOT NULL,
+                price_input_mode TEXT NOT NULL DEFAULT 'HT',
                 source_document_id INTEGER,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (customer_id) REFERENCES customers(id),
@@ -408,6 +418,8 @@ def init_db() -> None:
                 quantity REAL NOT NULL,
                 unit TEXT NOT NULL DEFAULT 'unité',
                 unit_price REAL NOT NULL,
+                line_type TEXT NOT NULL DEFAULT 'CLASSIC',
+                input_amount REAL,
                 discount_rate REAL NOT NULL DEFAULT 0,
                 vat_rate REAL NOT NULL DEFAULT 0,
                 line_subtotal REAL NOT NULL,
@@ -453,6 +465,86 @@ def init_db() -> None:
                 CHECK (expires_at > created_at)
             );
 
+            CREATE TABLE IF NOT EXISTS invoice_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id INTEGER NOT NULL,
+                revision_no INTEGER NOT NULL,
+                changed_at TEXT NOT NULL,
+                changed_by TEXT NOT NULL,
+                change_reason TEXT NOT NULL,
+                snapshot TEXT NOT NULL,
+                pdf_bytes BLOB NOT NULL,
+                UNIQUE (document_id, revision_no),
+                FOREIGN KEY (document_id) REFERENCES documents(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS suppliers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                address TEXT NOT NULL DEFAULT '',
+                ice TEXT NOT NULL DEFAULT '',
+                if_number TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                supplier_id INTEGER NOT NULL,
+                purchase_date TEXT NOT NULL,
+                invoice_reference TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL,
+                subtotal REAL NOT NULL,
+                tax_total REAL NOT NULL,
+                total REAL NOT NULL,
+                payment_method TEXT NOT NULL DEFAULT '',
+                due_date TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS supplier_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                purchase_id INTEGER NOT NULL,
+                payment_date TEXT NOT NULL,
+                amount REAL NOT NULL CHECK (amount > 0),
+                method TEXT NOT NULL,
+                reference TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                cheque_status TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (purchase_id) REFERENCES purchases(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS bank_statements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bank_name TEXT NOT NULL,
+                account_name TEXT NOT NULL,
+                statement_month INTEGER NOT NULL,
+                statement_year INTEGER NOT NULL,
+                comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE (bank_name, account_name, statement_month, statement_year)
+            );
+
+            CREATE TABLE IF NOT EXISTS archive_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                purchase_id INTEGER,
+                supplier_payment_id INTEGER,
+                bank_statement_id INTEGER,
+                document_type TEXT NOT NULL,
+                original_name TEXT NOT NULL,
+                stored_name TEXT NOT NULL UNIQUE,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (purchase_id) REFERENCES purchases(id) ON DELETE CASCADE,
+                FOREIGN KEY (supplier_payment_id) REFERENCES supplier_payments(id) ON DELETE CASCADE,
+                FOREIGN KEY (bank_statement_id) REFERENCES bank_statements(id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_documents_type_date
                 ON documents(doc_type, issue_date);
             CREATE INDEX IF NOT EXISTS idx_documents_customer
@@ -463,6 +555,14 @@ def init_db() -> None:
                 ON client_requests(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry
                 ON auth_sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_invoice_revisions_document
+                ON invoice_revisions(document_id, revision_no);
+            CREATE INDEX IF NOT EXISTS idx_purchases_supplier_date
+                ON purchases(supplier_id, purchase_date);
+            CREATE INDEX IF NOT EXISTS idx_supplier_payments_purchase
+                ON supplier_payments(purchase_id, payment_date);
+            CREATE INDEX IF NOT EXISTS idx_archive_files_purchase
+                ON archive_files(purchase_id);
             """
         )
         for name, definition in {
@@ -476,6 +576,10 @@ def init_db() -> None:
             "show_prices_on_delivery_note": "INTEGER NOT NULL DEFAULT 1",
         }.items():
             _ensure_column(conn, "company_settings", name, definition)
+        _ensure_column(conn, "documents", "price_input_mode", "TEXT NOT NULL DEFAULT 'HT'")
+        _ensure_column(conn, "document_lines", "line_type", "TEXT NOT NULL DEFAULT 'CLASSIC'")
+        _ensure_column(conn, "document_lines", "input_amount", "REAL")
+        conn.execute("UPDATE document_lines SET input_amount = unit_price WHERE input_amount IS NULL")
         conn.execute(
             """
             INSERT OR IGNORE INTO company_settings
@@ -911,37 +1015,71 @@ def _next_number(conn: _ConnectionAdapter, doc_type: str, year: int) -> str:
 
 def calculate_lines(
     lines: Iterable[dict[str, Any]],
+    price_input_mode: str = "HT",
 ) -> tuple[list[dict[str, Any]], Decimal, Decimal, Decimal]:
+    price_input_mode = price_input_mode.upper().strip()
+    if price_input_mode not in {"HT", "TTC"}:
+        raise ValueError("Le mode de saisie doit être HT ou TTC.")
     calculated: list[dict[str, Any]] = []
     subtotal = Decimal("0")
     tax_total = Decimal("0")
     for line in lines:
         description = str(line.get("description", "")).strip()
-        quantity = _decimal(line.get("quantity"))
-        unit_price = _decimal(line.get("unit_price"))
+        line_type = str(line.get("line_type") or "CLASSIC").upper().strip()
+        if line_type not in {"CLASSIC", "FLAT", "DESCRIPTION"}:
+            raise ValueError("Type de ligne invalide.")
+        quantity = _decimal(line.get("quantity")) if line_type == "CLASSIC" else Decimal("0")
+        if price_input_mode == "TTC" and line.get("input_amount") is not None:
+            raw_input_amount = line.get("input_amount")
+        elif line.get("unit_price") is not None:
+            raw_input_amount = line.get("unit_price")
+        else:
+            raw_input_amount = line.get("input_amount")
+        input_amount = _decimal(raw_input_amount)
         discount = _decimal(line.get("discount_rate"))
         vat = _decimal(line.get("vat_rate"))
-        if not description or quantity <= 0:
+        if not description:
             continue
-        if unit_price < 0:
-            raise ValueError("Le prix unitaire ne peut pas être négatif.")
+        if line_type == "CLASSIC" and quantity <= 0:
+            raise ValueError("La quantité est obligatoire pour une prestation classique.")
+        if input_amount < 0:
+            raise ValueError("Le montant ne peut pas être négatif.")
         if discount < 0 or discount > 100:
             raise ValueError("La remise doit être comprise entre 0 et 100 %.")
         if vat < 0 or vat > 100:
             raise ValueError("Le taux de TVA doit être compris entre 0 et 100 %.")
-        base = quantity * unit_price * (Decimal("1") - discount / Decimal("100"))
-        tax = base * vat / Decimal("100")
-        line_subtotal = _round(base)
-        line_tax = _round(tax)
-        line_total = line_subtotal + line_tax
+        multiplier = quantity if line_type == "CLASSIC" else Decimal("1")
+        if line_type == "DESCRIPTION":
+            unit_price = Decimal("0")
+            line_subtotal = line_tax = line_total = Decimal("0")
+            input_amount = Decimal("0")
+            discount = Decimal("0")
+            vat = Decimal("0")
+        elif price_input_mode == "TTC":
+            gross_total = _round(
+                multiplier * input_amount * (Decimal("1") - discount / Decimal("100"))
+            )
+            divisor = Decimal("1") + vat / Decimal("100")
+            line_subtotal = _round(gross_total / divisor)
+            line_tax = gross_total - line_subtotal
+            line_total = gross_total
+            unit_price = _round(input_amount / divisor)
+        else:
+            unit_price = input_amount
+            base = multiplier * unit_price * (Decimal("1") - discount / Decimal("100"))
+            line_subtotal = _round(base)
+            line_tax = _round(line_subtotal * vat / Decimal("100"))
+            line_total = line_subtotal + line_tax
         calculated.append(
             {
                 "id": _optional_line_id(line.get("id")),
                 "item_id": _optional_line_id(line.get("item_id")),
                 "description": description,
                 "quantity": quantity,
-                "unit": str(line.get("unit") or "unité"),
+                "unit": str(line.get("unit") or "unité") if line_type == "CLASSIC" else "",
                 "unit_price": unit_price,
+                "line_type": line_type,
+                "input_amount": input_amount,
                 "discount_rate": discount,
                 "vat_rate": vat,
                 "line_subtotal": line_subtotal,
@@ -977,6 +1115,8 @@ def _line_values(line: Mapping[str, Any]) -> tuple[Any, ...]:
         _decimal(line.get("quantity")),
         str(line.get("unit") or "unité"),
         _decimal(line.get("unit_price")),
+        str(line.get("line_type") or "CLASSIC"),
+        _decimal(line.get("input_amount")),
         _decimal(line.get("discount_rate")),
         _decimal(line.get("vat_rate")),
         _decimal(line.get("line_subtotal")),
@@ -1013,7 +1153,7 @@ def _sync_postgres_document_lines(
                 """
                 UPDATE document_lines
                 SET item_id = ?, description = ?, quantity = ?, unit = ?, unit_price = ?,
-                    discount_rate = ?, vat_rate = ?, line_subtotal = ?, line_tax = ?,
+                    line_type = ?, input_amount = ?, discount_rate = ?, vat_rate = ?, line_subtotal = ?, line_tax = ?,
                     line_total = ?
                 WHERE id = ? AND document_id = ?
                 """,
@@ -1031,8 +1171,8 @@ def _sync_postgres_document_lines(
             """
             INSERT INTO document_lines
                 (document_id, item_id, description, quantity, unit, unit_price,
-                 discount_rate, vat_rate, line_subtotal, line_tax, line_total)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 line_type, input_amount, discount_rate, vat_rate, line_subtotal, line_tax, line_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [(document_id, *_line_values(line)) for line in new_lines],
         )
@@ -1050,6 +1190,7 @@ def create_document(
     notes: str = "",
     terms: str = "",
     source_document_id: int | None = None,
+    price_input_mode: str = "HT",
 ) -> tuple[int, str]:
     if doc_type not in DOCUMENT_PATTERNS:
         raise ValueError("Type de document inconnu.")
@@ -1057,7 +1198,8 @@ def create_document(
         raise ValueError("Statut de document invalide.")
     issue_iso = issue_date.isoformat() if isinstance(issue_date, date) else str(issue_date)
     due_iso = due_date.isoformat() if isinstance(due_date, date) else (str(due_date) if due_date else None)
-    calculated, subtotal, tax_total, total = calculate_lines(lines)
+    price_input_mode = price_input_mode.upper().strip()
+    calculated, subtotal, tax_total, total = calculate_lines(lines, price_input_mode)
     if not calculated:
         raise ValueError("Ajoutez au moins une ligne valide au document.")
 
@@ -1068,8 +1210,9 @@ def create_document(
             """
             INSERT INTO documents
                 (doc_type, number, customer_id, issue_date, due_date, status, notes,
-                 terms, subtotal, tax_total, total, currency, source_document_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 terms, subtotal, tax_total, total, currency, price_input_mode,
+                 source_document_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 doc_type,
@@ -1084,6 +1227,7 @@ def create_document(
                 tax_total,
                 total,
                 currency,
+                price_input_mode,
                 source_document_id,
                 _now(),
             ),
@@ -1092,8 +1236,8 @@ def create_document(
             """
             INSERT INTO document_lines
                 (document_id, item_id, description, quantity, unit, unit_price,
-                 discount_rate, vat_rate, line_subtotal, line_tax, line_total)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 line_type, input_amount, discount_rate, vat_rate, line_subtotal, line_tax, line_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -1103,6 +1247,8 @@ def create_document(
                     line["quantity"],
                     line["unit"],
                     line["unit_price"],
+                    line["line_type"],
+                    line["input_amount"],
                     line["discount_rate"],
                     line["vat_rate"],
                     line["line_subtotal"],
@@ -1191,7 +1337,7 @@ def get_document(document_id: int) -> dict[str, Any]:
         return _get_document_with_connection(conn, document_id)
 
 
-def update_invoice(
+def update_document(
     document_id: int,
     *,
     customer_id: int,
@@ -1203,12 +1349,18 @@ def update_invoice(
     terms: str = "",
     change_reason: str = "",
     changed_by: str = "admin",
+    price_input_mode: str = "HT",
 ) -> None:
     issue_iso = issue_date.isoformat() if isinstance(issue_date, date) else str(issue_date)
     due_iso = due_date.isoformat() if isinstance(due_date, date) else (str(due_date) if due_date else None)
-    calculated, subtotal, tax_total, total = calculate_lines(lines)
+    price_input_mode = price_input_mode.upper().strip()
+    calculated, subtotal, tax_total, total = calculate_lines(lines, price_input_mode)
     if not calculated:
-        raise ValueError("Ajoutez au moins une ligne valide à la facture.")
+        raise ValueError("Ajoutez au moins une ligne valide au document.")
+    reason = change_reason.strip()
+    actor = changed_by.strip() or "admin"
+    if not reason:
+        raise ValueError("Le motif de modification est obligatoire.")
 
     with connection() as conn:
         lock = " FOR UPDATE" if conn.backend == "postgres" else ""
@@ -1225,22 +1377,14 @@ def update_invoice(
             (document_id,),
         ).fetchone()
         if row is None:
-            raise ValueError("Facture introuvable.")
-        invoice = dict(row)
-        if invoice["doc_type"] != "FACTURE":
-            raise InvoiceModificationError("Seules les factures peuvent être modifiées ici.")
-        if conn.backend == "sqlite" and (
-            invoice["status"] != "Brouillon" or int(invoice["payment_count"])
-        ):
-            raise InvoiceModificationError(
-                "La version SQLite historique conserve la modification limitée aux brouillons sans paiement."
-            )
+            raise ValueError("Document introuvable.")
+        document_row = dict(row)
 
-        paid_amount = _round(_decimal(invoice["paid_amount"]))
-        payment_total = _round(_decimal(invoice["payment_total"]))
+        paid_amount = _round(_decimal(document_row["paid_amount"]))
+        payment_total = _round(_decimal(document_row["payment_total"]))
         if paid_amount != payment_total:
             raise DatabaseIntegrityError(
-                "Le total des paiements ne correspond pas au montant encaissé de la facture."
+                "Le total des paiements ne correspond pas au montant encaissé du document."
             )
         if total < payment_total:
             raise InvoiceModificationError(
@@ -1248,65 +1392,46 @@ def update_invoice(
                 "Aucun paiement n'a été modifié."
             )
 
-        new_status = str(invoice["status"])
-        if new_status != "Annulée":
+        new_status = str(document_row["status"])
+        if document_row["doc_type"] == "FACTURE" and new_status != "Annulée":
             if payment_total > 0 and payment_total == total:
                 new_status = "Payée"
             elif payment_total > 0:
                 new_status = "Partiellement payée"
 
-        if conn.backend == "postgres":
-            reason = change_reason.strip()
-            actor = changed_by.strip() or "admin"
-            if not reason:
-                raise ValueError("Le motif de modification est obligatoire.")
-            previous_document = _get_document_with_connection(conn, document_id)
-            company_row = conn.execute(
-                "SELECT * FROM company_settings WHERE id = 1"
-            ).fetchone()
-            if company_row is None:
-                raise DatabaseIntegrityError("Les paramètres société sont introuvables.")
-            from core.pdf_export import build_document_pdf
+        previous_document = _get_document_with_connection(conn, document_id)
+        company_row = conn.execute("SELECT * FROM company_settings WHERE id = 1").fetchone()
+        if company_row is None:
+            raise DatabaseIntegrityError("Les paramètres société sont introuvables.")
+        from core.pdf_export import build_document_pdf
 
-            previous_pdf = build_document_pdf(previous_document, dict(company_row))
-            snapshot = json.dumps(
-                previous_document,
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            )
-            revision_row = conn.execute(
-                """
-                SELECT COALESCE(MAX(revision_no), 0) + 1 AS next_revision
-                FROM invoice_revisions WHERE document_id = ?
-                """,
-                (document_id,),
-            ).fetchone()
-            revision_no = int(dict(revision_row)["next_revision"])
-            conn.execute(
-                """
-                INSERT INTO invoice_revisions
-                    (document_id, revision_no, changed_at, changed_by, change_reason,
-                     snapshot, pdf_bytes)
-                VALUES (?, ?, ?, ?, ?, CAST(? AS JSONB), ?)
-                """,
-                (
-                    document_id,
-                    revision_no,
-                    _now(),
-                    actor,
-                    reason,
-                    snapshot,
-                    previous_pdf,
-                ),
-            )
+        previous_pdf = build_document_pdf(previous_document, dict(company_row))
+        snapshot = json.dumps(previous_document, ensure_ascii=False, sort_keys=True, default=str)
+        revision_row = conn.execute(
+            """
+            SELECT COALESCE(MAX(revision_no), 0) + 1 AS next_revision
+            FROM invoice_revisions WHERE document_id = ?
+            """,
+            (document_id,),
+        ).fetchone()
+        revision_no = int(dict(revision_row)["next_revision"])
+        snapshot_placeholder = "CAST(? AS JSONB)" if conn.backend == "postgres" else "?"
+        conn.execute(
+            f"""
+            INSERT INTO invoice_revisions
+                (document_id, revision_no, changed_at, changed_by, change_reason,
+                 snapshot, pdf_bytes)
+            VALUES (?, ?, ?, ?, ?, {snapshot_placeholder}, ?)
+            """,
+            (document_id, revision_no, _now(), actor, reason, snapshot, previous_pdf),
+        )
 
         conn.execute(
             """
             UPDATE documents
             SET customer_id = ?, issue_date = ?, due_date = ?, notes = ?, terms = ?,
                 subtotal = ?, tax_total = ?, total = ?, paid_amount = ?, status = ?,
-                currency = ?
+                currency = ?, price_input_mode = ?
             WHERE id = ?
             """,
             (
@@ -1321,6 +1446,7 @@ def update_invoice(
                 payment_total,
                 new_status,
                 currency,
+                price_input_mode,
                 document_id,
             ),
         )
@@ -1337,16 +1463,14 @@ def update_invoice(
                 """
                 INSERT INTO document_lines
                     (document_id, item_id, description, quantity, unit, unit_price,
-                     discount_rate, vat_rate, line_subtotal, line_tax, line_total)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     line_type, input_amount, discount_rate, vat_rate, line_subtotal, line_tax, line_total)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [(document_id, *_line_values(line)) for line in calculated],
             )
 
 
-def list_invoice_revisions(document_id: int) -> list[dict[str, Any]]:
-    if get_backend_name() != "postgres":
-        return []
+def list_document_revisions(document_id: int) -> list[dict[str, Any]]:
     return _rows(
         """
         SELECT id, revision_no, changed_at, changed_by, change_reason
@@ -1358,9 +1482,7 @@ def list_invoice_revisions(document_id: int) -> list[dict[str, Any]]:
     )
 
 
-def get_invoice_revision_pdf(revision_id: int, document_id: int) -> bytes:
-    if get_backend_name() != "postgres":
-        raise ValueError("L'historique PDF est disponible uniquement sur PostgreSQL.")
+def get_document_revision_pdf(revision_id: int, document_id: int) -> bytes:
     with connection() as conn:
         row = conn.execute(
             """
@@ -1370,8 +1492,14 @@ def get_invoice_revision_pdf(revision_id: int, document_id: int) -> bytes:
             (revision_id, document_id),
         ).fetchone()
         if row is None:
-            raise ValueError("Version de facture introuvable.")
+            raise ValueError("Version de document introuvable.")
         return bytes(dict(row)["pdf_bytes"])
+
+
+# Compatibilité des appels existants.
+update_invoice = update_document
+list_invoice_revisions = list_document_revisions
+get_invoice_revision_pdf = get_document_revision_pdf
 
 
 def archive_invoice(document_id: int) -> None:
@@ -1458,6 +1586,7 @@ def convert_document(source_id: int, target_type: str) -> tuple[int, str]:
             notes=source["notes"],
             terms=source["terms"],
             source_document_id=source_id,
+            price_input_mode=source.get("price_input_mode") or "HT",
         )
     except DuplicateValueError:
         existing = find_conversion(source_id, target_type)
@@ -1532,6 +1661,478 @@ def list_payments() -> list[dict[str, Any]]:
         JOIN documents d ON d.id = p.document_id
         JOIN customers c ON c.id = d.customer_id
         ORDER BY p.payment_date DESC, p.id DESC
+        """
+    )
+
+
+def add_supplier(values: Mapping[str, Any]) -> int:
+    name = str(values.get("name") or "").strip()
+    if not name:
+        raise ValueError("Le nom du fournisseur est obligatoire.")
+    with connection() as conn:
+        return _insert_id(
+            conn,
+            """
+            INSERT INTO suppliers (name, phone, email, address, ice, if_number, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                name,
+                str(values.get("phone") or "").strip(),
+                str(values.get("email") or "").strip(),
+                str(values.get("address") or "").strip(),
+                str(values.get("ice") or "").strip(),
+                str(values.get("if_number") or "").strip(),
+                bool(values.get("active", True)),
+                _now(),
+            ),
+        )
+
+
+def update_supplier(supplier_id: int, values: Mapping[str, Any]) -> None:
+    name = str(values.get("name") or "").strip()
+    if not name:
+        raise ValueError("Le nom du fournisseur est obligatoire.")
+    with connection() as conn:
+        result = conn.execute(
+            """
+            UPDATE suppliers SET name = ?, phone = ?, email = ?, address = ?, ice = ?,
+                if_number = ?, active = ? WHERE id = ?
+            """,
+            (
+                name,
+                str(values.get("phone") or "").strip(),
+                str(values.get("email") or "").strip(),
+                str(values.get("address") or "").strip(),
+                str(values.get("ice") or "").strip(),
+                str(values.get("if_number") or "").strip(),
+                bool(values.get("active", True)),
+                supplier_id,
+            ),
+        )
+        if result.rowcount == 0:
+            raise ValueError("Fournisseur introuvable.")
+
+
+def list_suppliers(search: str = "", active_only: bool = True) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if active_only:
+        clauses.append("s.active = ?")
+        params.append(True)
+    if search.strip():
+        operator = "ILIKE" if get_backend_name() == "postgres" else "LIKE"
+        clauses.append(f"(s.name {operator} ? OR s.email {operator} ? OR s.phone {operator} ?)")
+        term = f"%{search.strip()}%"
+        params.extend([term, term, term])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return _rows(
+        f"""
+        SELECT s.*, COUNT(DISTINCT p.id) AS purchase_count,
+               COALESCE(SUM(p.total), 0) AS purchase_total
+        FROM suppliers s
+        LEFT JOIN purchases p ON p.supplier_id = s.id
+        {where}
+        GROUP BY s.id
+        ORDER BY s.name
+        """,
+        params,
+    )
+
+
+def delete_supplier(supplier_id: int) -> None:
+    with connection() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) AS count FROM purchases WHERE supplier_id = ?", (supplier_id,)
+        ).fetchone()["count"]
+        if int(count):
+            raise SupplierInUseError(
+                "Suppression impossible : ce fournisseur possède un historique d'achats."
+            )
+        result = conn.execute("DELETE FROM suppliers WHERE id = ?", (supplier_id,))
+        if result.rowcount == 0:
+            raise ValueError("Fournisseur introuvable.")
+
+
+def _purchase_status(total: Any, paid: Any, due_date: Any, today: date | None = None) -> str:
+    total_amount = _round(_decimal(total))
+    paid_amount = _round(_decimal(paid))
+    if paid_amount >= total_amount:
+        return "Payé"
+    current_day = today or date.today()
+    if due_date:
+        due = due_date if isinstance(due_date, date) else date.fromisoformat(str(due_date)[:10])
+        if due < current_day:
+            return "En retard"
+    return "Partiellement payé" if paid_amount > 0 else "Non payé"
+
+
+def _purchase_amounts(values: Mapping[str, Any]) -> tuple[Decimal, Decimal, Decimal]:
+    subtotal = _round(_decimal(values.get("subtotal")))
+    tax_total = _round(_decimal(values.get("tax_total")))
+    total = _round(_decimal(values.get("total")))
+    if min(subtotal, tax_total, total) < 0:
+        raise ValueError("Les montants d'achat ne peuvent pas être négatifs.")
+    if total != subtotal + tax_total:
+        raise ValueError("Le total TTC doit être égal au montant HT augmenté de la TVA.")
+    return subtotal, tax_total, total
+
+
+def create_purchase(values: Mapping[str, Any]) -> int:
+    description = str(values.get("description") or "").strip()
+    if not description:
+        raise ValueError("La description de l'achat est obligatoire.")
+    subtotal, tax_total, total = _purchase_amounts(values)
+    purchase_date = values.get("purchase_date") or date.today()
+    due_date = values.get("due_date")
+    with connection() as conn:
+        return _insert_id(
+            conn,
+            """
+            INSERT INTO purchases
+                (supplier_id, purchase_date, invoice_reference, description, subtotal,
+                 tax_total, total, payment_method, due_date, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(values["supplier_id"]),
+                purchase_date.isoformat() if isinstance(purchase_date, date) else str(purchase_date),
+                str(values.get("invoice_reference") or "").strip(),
+                description,
+                subtotal,
+                tax_total,
+                total,
+                str(values.get("payment_method") or "").strip(),
+                due_date.isoformat() if isinstance(due_date, date) else (str(due_date) if due_date else None),
+                _now(),
+            ),
+        )
+
+
+def update_purchase(purchase_id: int, values: Mapping[str, Any]) -> None:
+    description = str(values.get("description") or "").strip()
+    if not description:
+        raise ValueError("La description de l'achat est obligatoire.")
+    subtotal, tax_total, total = _purchase_amounts(values)
+    purchase_date = values.get("purchase_date") or date.today()
+    due_date = values.get("due_date")
+    with connection() as conn:
+        committed = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS amount FROM supplier_payments WHERE purchase_id = ?",
+            (purchase_id,),
+        ).fetchone()["amount"]
+        if total < _round(_decimal(committed)):
+            raise ValueError("Le nouveau total est inférieur aux paiements fournisseurs enregistrés.")
+        result = conn.execute(
+            """
+            UPDATE purchases SET supplier_id = ?, purchase_date = ?, invoice_reference = ?,
+                description = ?, subtotal = ?, tax_total = ?, total = ?, payment_method = ?,
+                due_date = ? WHERE id = ?
+            """,
+            (
+                int(values["supplier_id"]),
+                purchase_date.isoformat() if isinstance(purchase_date, date) else str(purchase_date),
+                str(values.get("invoice_reference") or "").strip(),
+                description,
+                subtotal,
+                tax_total,
+                total,
+                str(values.get("payment_method") or "").strip(),
+                due_date.isoformat() if isinstance(due_date, date) else (str(due_date) if due_date else None),
+                purchase_id,
+            ),
+        )
+        if result.rowcount == 0:
+            raise ValueError("Achat introuvable.")
+
+
+def list_purchases(supplier_id: int | None = None) -> list[dict[str, Any]]:
+    where = "WHERE p.supplier_id = ?" if supplier_id else ""
+    params = (supplier_id,) if supplier_id else ()
+    rows = _rows(
+        f"""
+        SELECT p.*, s.name AS supplier_name,
+               COALESCE(SUM(CASE
+                   WHEN sp.method = 'Chèque' AND COALESCE(sp.cheque_status, '') != 'Débité' THEN 0
+                   ELSE sp.amount END), 0) AS paid_amount,
+               COALESCE(SUM(sp.amount), 0) AS committed_amount
+        FROM purchases p
+        JOIN suppliers s ON s.id = p.supplier_id
+        LEFT JOIN supplier_payments sp ON sp.purchase_id = p.id
+        {where}
+        GROUP BY p.id, s.name
+        ORDER BY p.purchase_date DESC, p.id DESC
+        """,
+        params,
+    )
+    for row in rows:
+        row["balance"] = _round(_decimal(row["total"]) - _decimal(row["paid_amount"]))
+        row["status"] = _purchase_status(row["total"], row["paid_amount"], row.get("due_date"))
+    return rows
+
+
+def get_purchase(purchase_id: int) -> dict[str, Any]:
+    matches = [row for row in list_purchases() if int(row["id"]) == purchase_id]
+    if not matches:
+        raise ValueError("Achat introuvable.")
+    purchase = matches[0]
+    purchase["payments"] = _rows(
+        "SELECT * FROM supplier_payments WHERE purchase_id = ? ORDER BY payment_date DESC, id DESC",
+        (purchase_id,),
+    )
+    purchase["files"] = list_archive_files(purchase_id=purchase_id)
+    return purchase
+
+
+def record_supplier_payment(
+    purchase_id: int,
+    payment_date: date | str,
+    amount: Any,
+    method: str,
+    reference: str = "",
+    notes: str = "",
+    cheque_status: str | None = None,
+) -> int:
+    amount_decimal = _round(_decimal(amount))
+    if amount_decimal <= 0:
+        raise ValueError("Le montant doit être supérieur à zéro.")
+    method = method.strip()
+    if method == "Chèque":
+        cheque_status = cheque_status or "Émis"
+        if cheque_status not in {"Émis", "Déposé", "Débité"}:
+            raise ValueError("Étape de chèque invalide.")
+    else:
+        cheque_status = None
+    with connection() as conn:
+        lock = " FOR UPDATE" if conn.backend == "postgres" else ""
+        purchase = conn.execute(
+            f"SELECT total FROM purchases WHERE id = ?{lock}", (purchase_id,)
+        ).fetchone()
+        if purchase is None:
+            raise ValueError("Achat introuvable.")
+        committed = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS amount FROM supplier_payments WHERE purchase_id = ?",
+            (purchase_id,),
+        ).fetchone()["amount"]
+        if _round(_decimal(committed) + amount_decimal) > _round(_decimal(purchase["total"])):
+            raise ValueError("Le paiement dépasse le montant restant de l'achat.")
+        return _insert_id(
+            conn,
+            """
+            INSERT INTO supplier_payments
+                (purchase_id, payment_date, amount, method, reference, notes, cheque_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                purchase_id,
+                payment_date.isoformat() if isinstance(payment_date, date) else str(payment_date),
+                amount_decimal,
+                method,
+                reference.strip(),
+                notes.strip(),
+                cheque_status,
+                _now(),
+            ),
+        )
+
+
+def update_supplier_cheque_status(payment_id: int, cheque_status: str) -> None:
+    if cheque_status not in {"Émis", "Déposé", "Débité"}:
+        raise ValueError("Étape de chèque invalide.")
+    with connection() as conn:
+        result = conn.execute(
+            "UPDATE supplier_payments SET cheque_status = ? WHERE id = ? AND method = 'Chèque'",
+            (cheque_status, payment_id),
+        )
+        if result.rowcount == 0:
+            raise ValueError("Paiement par chèque introuvable.")
+
+
+def supplier_dashboard_data() -> dict[str, Any]:
+    purchases = list_purchases()
+    today = date.today()
+    upcoming_limit = today + timedelta(days=30)
+    return {
+        "purchase_total": sum((_decimal(row["total"]) for row in purchases), Decimal("0")),
+        "paid_total": sum((_decimal(row["paid_amount"]) for row in purchases), Decimal("0")),
+        "debt_total": sum((_decimal(row["balance"]) for row in purchases), Decimal("0")),
+        "overdue_total": sum(
+            (_decimal(row["balance"]) for row in purchases if row["status"] == "En retard"),
+            Decimal("0"),
+        ),
+        "upcoming_total": sum(
+            (
+                _decimal(row["balance"])
+                for row in purchases
+                if row.get("due_date")
+                and today <= date.fromisoformat(str(row["due_date"])[:10]) <= upcoming_limit
+                and row["status"] != "Payé"
+            ),
+            Decimal("0"),
+        ),
+    }
+
+
+def archive_storage_dir() -> Path:
+    configured = os.environ.get("ARCHIVE_DIR", "").strip()
+    root = Path(configured) if configured else DATA_DIR / "archives"
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
+def save_archive_file(
+    content: bytes,
+    original_name: str,
+    document_type: str,
+    *,
+    purchase_id: int | None = None,
+    supplier_payment_id: int | None = None,
+    bank_statement_id: int | None = None,
+    mime_type: str = "",
+) -> int:
+    if not content:
+        raise ValueError("Le fichier est vide.")
+    if len(content) > 20 * 1024 * 1024:
+        raise ValueError("Le fichier dépasse la limite de 20 Mo.")
+    suffix = Path(original_name).suffix.lower()
+    allowed = {".pdf", ".jpg", ".jpeg", ".png"}
+    if suffix not in allowed:
+        raise ValueError("Formats acceptés : PDF, JPG, JPEG et PNG.")
+    parents = [purchase_id, supplier_payment_id, bank_statement_id]
+    if sum(value is not None for value in parents) != 1:
+        raise ValueError("Le justificatif doit être rattaché à une seule opération.")
+    stored_name = f"{uuid.uuid4().hex}{suffix}"
+    target = archive_storage_dir() / stored_name
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary.write_bytes(content)
+    temporary.replace(target)
+    detected_mime = mime_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    try:
+        with connection() as conn:
+            return _insert_id(
+                conn,
+                """
+                INSERT INTO archive_files
+                    (purchase_id, supplier_payment_id, bank_statement_id, document_type,
+                     original_name, stored_name, mime_type, size_bytes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    purchase_id,
+                    supplier_payment_id,
+                    bank_statement_id,
+                    document_type.strip() or "Autre",
+                    Path(original_name).name,
+                    stored_name,
+                    detected_mime,
+                    len(content),
+                    _now(),
+                ),
+            )
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def list_archive_files(
+    search: str = "",
+    document_type: str | None = None,
+    supplier_id: int | None = None,
+    purchase_id: int | None = None,
+    created_from: date | None = None,
+    created_to: date | None = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if search.strip():
+        operator = "ILIKE" if get_backend_name() == "postgres" else "LIKE"
+        clauses.append(f"(a.original_name {operator} ? OR a.document_type {operator} ?)")
+        term = f"%{search.strip()}%"
+        params.extend([term, term])
+    if document_type:
+        clauses.append("a.document_type = ?")
+        params.append(document_type)
+    if supplier_id:
+        clauses.append("p.supplier_id = ?")
+        params.append(supplier_id)
+    if purchase_id:
+        clauses.append("p.id = ?")
+        params.append(purchase_id)
+    if created_from:
+        clauses.append("a.created_at >= ?")
+        params.append(created_from.isoformat())
+    if created_to:
+        clauses.append("a.created_at < ?")
+        params.append((created_to + timedelta(days=1)).isoformat())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return _rows(
+        f"""
+        SELECT a.*, p.invoice_reference, p.purchase_date, s.name AS supplier_name,
+               bs.bank_name, bs.account_name, bs.statement_month, bs.statement_year
+        FROM archive_files a
+        LEFT JOIN supplier_payments sp ON sp.id = a.supplier_payment_id
+        LEFT JOIN purchases p ON p.id = COALESCE(a.purchase_id, sp.purchase_id)
+        LEFT JOIN suppliers s ON s.id = p.supplier_id
+        LEFT JOIN bank_statements bs ON bs.id = a.bank_statement_id
+        {where}
+        ORDER BY a.created_at DESC, a.id DESC
+        """,
+        params,
+    )
+
+
+def read_archive_file(file_id: int) -> tuple[dict[str, Any], bytes]:
+    rows = _rows("SELECT * FROM archive_files WHERE id = ?", (file_id,))
+    if not rows:
+        raise ValueError("Archive introuvable.")
+    metadata = rows[0]
+    root = archive_storage_dir()
+    path = (root / str(metadata["stored_name"])).resolve()
+    if path.parent != root or not path.is_file():
+        raise ValueError("Le fichier archivé est indisponible.")
+    return metadata, path.read_bytes()
+
+
+def delete_archive_file(file_id: int) -> None:
+    rows = _rows("SELECT stored_name FROM archive_files WHERE id = ?", (file_id,))
+    if not rows:
+        raise ValueError("Archive introuvable.")
+    with connection() as conn:
+        conn.execute("DELETE FROM archive_files WHERE id = ?", (file_id,))
+    (archive_storage_dir() / str(rows[0]["stored_name"])).unlink(missing_ok=True)
+
+
+def create_bank_statement(
+    bank_name: str,
+    account_name: str,
+    statement_month: int,
+    statement_year: int,
+    comment: str = "",
+) -> int:
+    if not bank_name.strip() or not account_name.strip():
+        raise ValueError("La banque et le compte sont obligatoires.")
+    if statement_month not in range(1, 13):
+        raise ValueError("Mois invalide.")
+    with connection() as conn:
+        return _insert_id(
+            conn,
+            """
+            INSERT INTO bank_statements
+                (bank_name, account_name, statement_month, statement_year, comment, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (bank_name.strip(), account_name.strip(), statement_month, statement_year, comment.strip(), _now()),
+        )
+
+
+def list_bank_statements() -> list[dict[str, Any]]:
+    return _rows(
+        """
+        SELECT bs.*, COUNT(a.id) AS file_count
+        FROM bank_statements bs
+        LEFT JOIN archive_files a ON a.bank_statement_id = bs.id
+        GROUP BY bs.id
+        ORDER BY bs.statement_year DESC, bs.statement_month DESC
         """
     )
 

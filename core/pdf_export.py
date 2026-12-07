@@ -160,25 +160,37 @@ def build_document_pdf(document: dict, company: dict) -> bytes:
     show_prices = not delivery_note or bool(company.get("show_prices_on_delivery_note", 1))
 
     if show_prices:
-        table_data = [["Désignation", "Prix unitaire HT", "Quantité", "Prix total HT"]]
+        input_mode = str(document.get("price_input_mode") or "HT")
+        price_heading = "Prix / montant TTC saisi" if input_mode == "TTC" else "Prix / montant HT"
+        table_data = [["Désignation", price_heading, "Quantité", "Total HT"]]
         for line in document["lines"]:
-            description = _safe(line["description"])
+            line_type = str(line.get("line_type") or "CLASSIC")
+            description = _safe(line["description"]).replace("\n", "<br/>")
             if float(line.get("discount_rate", 0)):
                 description += f"<br/><font color='#6B7280'>Remise : {line['discount_rate']:g} %</font>"
+            amount = "" if line_type == "DESCRIPTION" else money(
+                line.get("input_amount", line.get("unit_price", 0)), document["currency"]
+            )
+            quantity = (
+                f"{line['quantity']:g} {_safe(line['unit'])}"
+                if line_type == "CLASSIC"
+                else ""
+            )
             table_data.append([
                 Paragraph(description, styles["Small"]),
-                money(line["unit_price"], document["currency"]),
-                f"{line['quantity']:g} {_safe(line['unit'])}",
-                money(line["line_subtotal"], document["currency"]),
+                amount,
+                quantity,
+                "" if line_type == "DESCRIPTION" else money(line["line_subtotal"], document["currency"]),
             ])
         widths = [84 * mm, 29 * mm, 25 * mm, 32 * mm]
     else:
         table_data = [["Désignation", "Quantité", "Unité"]]
         for line in document["lines"]:
+            line_type = str(line.get("line_type") or "CLASSIC")
             table_data.append([
-                Paragraph(_safe(line["description"]), styles["Small"]),
-                f"{line['quantity']:g}",
-                _safe(line["unit"]),
+                Paragraph(_safe(line["description"]).replace("\n", "<br/>"), styles["Small"]),
+                f"{line['quantity']:g}" if line_type == "CLASSIC" else "",
+                _safe(line["unit"]) if line_type == "CLASSIC" else "",
             ])
         widths = [125 * mm, 20 * mm, 25 * mm]
 
@@ -198,7 +210,12 @@ def build_document_pdf(document: dict, company: dict) -> bytes:
     story.append(lines_table)
 
     if show_prices:
-        gross_subtotal = sum(float(line["quantity"]) * float(line["unit_price"]) for line in document["lines"])
+        gross_subtotal = sum(
+            (float(line["quantity"]) if str(line.get("line_type") or "CLASSIC") == "CLASSIC" else 1.0)
+            * float(line["unit_price"])
+            for line in document["lines"]
+            if str(line.get("line_type") or "CLASSIC") != "DESCRIPTION"
+        )
         discount_total = max(0.0, gross_subtotal - float(document["subtotal"]))
         total_rows = [["Sous-total", money(gross_subtotal, document["currency"])]]
         if discount_total > 0.004:

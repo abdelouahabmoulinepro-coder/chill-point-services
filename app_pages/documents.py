@@ -12,13 +12,13 @@ from core.database import (
     create_document,
     find_conversion,
     get_document,
-    get_invoice_revision_pdf,
+    get_document_revision_pdf,
     get_settings,
     list_customers,
     list_documents,
-    list_invoice_revisions,
+    list_document_revisions,
     list_items,
-    update_invoice,
+    update_document,
     update_document_status,
 )
 from core.formatting import DOCUMENT_LABELS, STATUS_OPTIONS, document_label, french_date, money
@@ -30,6 +30,7 @@ def blank_lines(default_vat: float = 20.0) -> pd.DataFrame:
         {
             "item_id": pd.Series([None], dtype="object"),
             "description": pd.Series([""], dtype="string"),
+            "line_type": pd.Series(["CLASSIC"], dtype="string"),
             "quantity": pd.Series([1.0], dtype="float"),
             "unit": pd.Series(["unité"], dtype="string"),
             "unit_price": pd.Series([0.0], dtype="float"),
@@ -46,9 +47,10 @@ def invoice_lines(lines: list[dict]) -> pd.DataFrame:
                 "id": line.get("id"),
                 "item_id": line.get("item_id"),
                 "description": line.get("description", ""),
+                "line_type": line.get("line_type") or "CLASSIC",
                 "quantity": float(line.get("quantity") or 0),
                 "unit": line.get("unit") or "unité",
-                "unit_price": float(line.get("unit_price") or 0),
+                "unit_price": float(line.get("input_amount", line.get("unit_price")) or 0),
                 "discount_rate": float(line.get("discount_rate") or 0),
                 "vat_rate": float(line.get("vat_rate") or 0),
             }
@@ -71,6 +73,7 @@ def clear_invoice_edit_state(document_id: int) -> None:
         "invoice_edit_issue_date",
         "invoice_edit_due_date",
         "invoice_edit_currency",
+        "invoice_edit_price_mode",
         "invoice_edit_notes",
         "invoice_edit_terms",
         "invoice_edit_reason",
@@ -80,6 +83,11 @@ def clear_invoice_edit_state(document_id: int) -> None:
 
 
 CURRENCIES = ["EUR", "XOF", "XAF", "USD", "GBP", "MAD", "DZD", "TND", "CDF"]
+LINE_TYPES = {
+    "CLASSIC": "Prestation classique",
+    "FLAT": "Prestation forfaitaire",
+    "DESCRIPTION": "Ligne descriptive",
+}
 
 
 settings = get_settings()
@@ -104,6 +112,9 @@ if mode == "Créer un document":
         default_due = date.today() + timedelta(days=30 if doc_type == "FACTURE" else 15)
         due_date = st.date_input("Échéance ou validité", value=default_due, disabled=doc_type == "BL")
         currency = st.selectbox("Devise", ["EUR", "XOF", "XAF", "USD", "GBP", "MAD", "DZD", "TND", "CDF"], index=["EUR", "XOF", "XAF", "USD", "GBP", "MAD", "DZD", "TND", "CDF"].index(settings["currency"]) if settings["currency"] in ["EUR", "XOF", "XAF", "USD", "GBP", "MAD", "DZD", "TND", "CDF"] else 0)
+        price_input_mode = st.segmented_control(
+            "Saisie des prix", ["HT", "TTC"], default="HT", required=True
+        )
 
     st.subheader("Lignes du document")
     edited_lines = st.data_editor(
@@ -111,13 +122,16 @@ if mode == "Créer un document":
         key="document_lines_editor",
         num_rows="dynamic",
         hide_index=True,
-        column_order=["description", "quantity", "unit", "unit_price", "discount_rate", "vat_rate"],
+        column_order=["line_type", "description", "quantity", "unit", "unit_price", "discount_rate", "vat_rate"],
         column_config={
             "item_id": None,
+            "line_type": st.column_config.SelectboxColumn(
+                "Type (CLASSIC / FLAT / DESCRIPTION)", options=list(LINE_TYPES)
+            ),
             "description": st.column_config.TextColumn("Description", required=True, width="large"),
-            "quantity": st.column_config.NumberColumn("Quantité", min_value=0.01, step=1.0, format="%.2f"),
-            "unit": st.column_config.SelectboxColumn("Unité", options=["unité", "heure", "jour", "forfait", "kg", "m", "m²", "lot"]),
-            "unit_price": st.column_config.NumberColumn(f"Prix HT ({currency})", min_value=0.0, step=1.0, format="%.2f"),
+            "quantity": st.column_config.NumberColumn("Quantité", min_value=0.0, step=1.0, format="%.2f"),
+            "unit": st.column_config.SelectboxColumn("Unité", options=["", "unité", "heure", "jour", "forfait", "kg", "m", "m²", "lot"]),
+            "unit_price": st.column_config.NumberColumn(f"Prix / montant {price_input_mode} ({currency})", min_value=0.0, step=1.0, format="%.2f"),
             "discount_rate": st.column_config.NumberColumn("Remise %", min_value=0.0, max_value=100.0, format="%.1f"),
             "vat_rate": st.column_config.NumberColumn("TVA %", min_value=0.0, max_value=100.0, format="%.1f"),
         },
@@ -133,13 +147,15 @@ if mode == "Créer un document":
                 description = item["name"]
                 if item.get("description"):
                     description += "\n" + item["description"]
-                new_row = pd.DataFrame([{"item_id": item["id"], "description": description, "quantity": 1.0, "unit": item["unit"], "unit_price": float(item["unit_price"]), "discount_rate": 0.0, "vat_rate": float(item["vat_rate"])}])
+                new_row = pd.DataFrame([{"item_id": item["id"], "line_type": "CLASSIC", "description": description, "quantity": 1.0, "unit": item["unit"], "unit_price": float(item["unit_price"]), "discount_rate": 0.0, "vat_rate": float(item["vat_rate"])}])
                 current = edited_lines[edited_lines["description"].astype(str).str.strip() != ""]
                 st.session_state.draft_lines = pd.concat([current, new_row], ignore_index=True)
                 st.session_state.pop("document_lines_editor", None)
                 st.rerun()
 
-    _, subtotal, tax_total, total = calculate_lines(edited_lines.to_dict("records"))
+    _, subtotal, tax_total, total = calculate_lines(
+        edited_lines.to_dict("records"), price_input_mode
+    )
     with st.container(horizontal=True, horizontal_alignment="right"):
         st.metric("Sous-total HT", money(subtotal, currency), border=True)
         st.metric("TVA", money(tax_total, currency), border=True)
@@ -159,6 +175,7 @@ if mode == "Créer un document":
                 lines=edited_lines.to_dict("records"),
                 notes=notes,
                 terms=terms,
+                price_input_mode=price_input_mode,
             )
             st.session_state.draft_lines = blank_lines(float(settings["default_vat"]))
             st.session_state.pop("document_lines_editor", None)
@@ -208,11 +225,12 @@ else:
             st.subheader(f"{document_label(document['doc_type'])} {document['number']}")
             st.badge(document["status"], icon=":material/info:", color="blue")
         st.caption(f"Client : {document['customer_name']} · Émis le {french_date(document['issue_date'])} · Devise : {document['currency']}")
-        line_frame = pd.DataFrame(document["lines"])[["description", "quantity", "unit", "unit_price", "discount_rate", "vat_rate", "line_total"]]
-        line_frame[["quantity", "unit_price", "discount_rate", "vat_rate", "line_total"]] = line_frame[
-            ["quantity", "unit_price", "discount_rate", "vat_rate", "line_total"]
-        ].astype(float)
-        line_frame.columns = ["Description", "Quantité", "Unité", "Prix HT", "Remise %", "TVA %", "Total TTC"]
+        line_frame = pd.DataFrame(document["lines"])[["line_type", "description", "quantity", "unit", "input_amount", "discount_rate", "vat_rate", "line_total"]]
+        descriptive = line_frame["line_type"] == "DESCRIPTION"
+        non_classic = line_frame["line_type"] != "CLASSIC"
+        line_frame.loc[non_classic, ["quantity", "unit"]] = None
+        line_frame.loc[descriptive, ["input_amount", "discount_rate", "vat_rate", "line_total"]] = None
+        line_frame.columns = ["Type", "Description", "Quantité", "Unité", f"Montant saisi {document.get('price_input_mode', 'HT')}", "Remise %", "TVA %", "Total TTC"]
         st.dataframe(line_frame, hide_index=True)
         if document["doc_type"] != "BL" or settings.get("show_prices_on_delivery_note"):
             with st.container(horizontal=True, horizontal_alignment="right"):
@@ -242,7 +260,7 @@ else:
                     st.success(f"Le document {number} a été créé.")
                     st.rerun()
 
-        if document["doc_type"] == "FACTURE":
+        if document["doc_type"] in DOCUMENT_LABELS:
             invoice_id = int(document["id"])
             edit_column, delete_column = st.columns(2)
             if edit_column.button(
@@ -260,12 +278,13 @@ else:
                 key=f"delete_invoice_{invoice_id}",
                 icon=":material/delete:",
                 use_container_width=True,
+                disabled=document["doc_type"] != "FACTURE",
             ):
                 st.session_state.deleting_invoice_id = invoice_id
                 st.session_state.pop("editing_invoice_id", None)
                 st.rerun()
 
-            revisions = list_invoice_revisions(invoice_id)
+            revisions = list_document_revisions(invoice_id)
             if revisions:
                 with st.expander(f"Historique des modifications ({len(revisions)})"):
                     for revision in revisions:
@@ -276,7 +295,7 @@ else:
                         )
                         st.download_button(
                             f"Télécharger le PDF de la version {revision_no}",
-                            data=get_invoice_revision_pdf(int(revision["id"]), invoice_id),
+                            data=get_document_revision_pdf(int(revision["id"]), invoice_id),
                             file_name=f"{document['number']}-version-{revision_no}.pdf",
                             mime="application/pdf",
                             key=f"download_invoice_revision_{revision['id']}",
@@ -317,7 +336,7 @@ else:
 
             if st.session_state.get("editing_invoice_id") == invoice_id:
                 st.divider()
-                st.subheader(f"Modifier la facture {document['number']}")
+                st.subheader(f"Modifier {document_label(document['doc_type']).lower()} {document['number']}")
                 customers = list_customers(active_only=False)
                 customer_map = {
                     int(customer["id"]): f"{customer['name']} · {customer['code']}"
@@ -354,6 +373,13 @@ else:
                     else 0,
                     key=f"invoice_edit_currency_{invoice_id}",
                 )
+                edited_price_mode = st.segmented_control(
+                    "Saisie des prix",
+                    ["HT", "TTC"],
+                    default=str(document.get("price_input_mode") or "HT"),
+                    required=True,
+                    key=f"invoice_edit_price_mode_{invoice_id}",
+                )
                 st.markdown("#### Prestations et produits")
                 edited_invoice_lines = st.data_editor(
                     invoice_lines(document["lines"]),
@@ -361,6 +387,7 @@ else:
                     num_rows="dynamic",
                     hide_index=True,
                     column_order=[
+                        "line_type",
                         "description",
                         "quantity",
                         "unit",
@@ -371,18 +398,21 @@ else:
                     column_config={
                         "id": None,
                         "item_id": None,
+                        "line_type": st.column_config.SelectboxColumn(
+                            "Type (CLASSIC / FLAT / DESCRIPTION)", options=list(LINE_TYPES)
+                        ),
                         "description": st.column_config.TextColumn(
                             "Description", required=True, width="large"
                         ),
                         "quantity": st.column_config.NumberColumn(
-                            "Quantité", min_value=0.01, step=1.0, format="%.2f"
+                            "Quantité", min_value=0.0, step=1.0, format="%.2f"
                         ),
                         "unit": st.column_config.SelectboxColumn(
                             "Unité",
-                            options=["unité", "heure", "jour", "forfait", "kg", "m", "m²", "lot"],
+                            options=["", "unité", "heure", "jour", "forfait", "kg", "m", "m²", "lot"],
                         ),
                         "unit_price": st.column_config.NumberColumn(
-                            f"Prix HT ({edited_currency})", min_value=0.0, step=1.0, format="%.2f"
+                            f"Prix / montant {edited_price_mode} ({edited_currency})", min_value=0.0, step=1.0, format="%.2f"
                         ),
                         "discount_rate": st.column_config.NumberColumn(
                             "Remise %", min_value=0.0, max_value=100.0, format="%.1f"
@@ -393,7 +423,7 @@ else:
                     },
                 )
                 _, edited_subtotal, edited_tax, edited_total = calculate_lines(
-                    edited_invoice_lines.to_dict("records")
+                    edited_invoice_lines.to_dict("records"), edited_price_mode
                 )
                 total_columns = st.columns(3)
                 total_columns[0].metric(
@@ -439,7 +469,7 @@ else:
                     st.rerun()
                 if save_invoice:
                     try:
-                        update_invoice(
+                        update_document(
                             invoice_id,
                             customer_id=int(edited_customer),
                             issue_date=edited_issue_date,
@@ -449,11 +479,12 @@ else:
                             notes=edited_notes,
                             terms=edited_terms,
                             change_reason=edited_reason,
+                            price_input_mode=edited_price_mode,
                         )
                         clear_invoice_edit_state(invoice_id)
                         st.session_state.pop("editing_invoice_id", None)
                         st.session_state.invoice_notice = (
-                            f"La facture {document['number']} a été modifiée avec succès."
+                            f"Le document {document['number']} a été modifié avec succès."
                         )
                         st.rerun()
                     except (DatabaseIntegrityError, ValueError) as error:

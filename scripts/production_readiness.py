@@ -23,6 +23,11 @@ BUSINESS_TABLES = (
     "payments",
     "client_requests",
     "invoice_revisions",
+    "suppliers",
+    "purchases",
+    "supplier_payments",
+    "bank_statements",
+    "archive_files",
 )
 
 
@@ -93,7 +98,16 @@ def main() -> None:
             "SELECT has_table_privilege(current_user, 'public.document_lines', 'DELETE')"
         ).fetchone()[0]:
             raise RuntimeError("Privilège DELETE absent pour document_lines.")
-        for protected_table in ("documents", "payments", "invoice_revisions"):
+        for deletable_table in ("suppliers", "archive_files"):
+            if not conn.execute(
+                "SELECT has_table_privilege(current_user, %s, 'DELETE')",
+                (f"public.{deletable_table}",),
+            ).fetchone()[0]:
+                raise RuntimeError(f"Privilège DELETE absent pour {deletable_table}.")
+        for protected_table in (
+            "documents", "payments", "invoice_revisions", "purchases",
+            "supplier_payments", "bank_statements",
+        ):
             if conn.execute(
                 "SELECT has_table_privilege(current_user, %s, 'DELETE')",
                 (f"public.{protected_table}",),

@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import threading
+import tempfile
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
+from pathlib import Path
 
 import psycopg
 from psycopg import sql
@@ -59,7 +61,7 @@ class PostgresIntegrationTest(unittest.TestCase):
 
     def test_settings_update_and_invoice_use_postgres_types(self):
         url = database._postgres_url()
-        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        sslmode = database.resolve_sslmode(url)
         with psycopg.connect(
             url,
             sslmode=sslmode,
@@ -117,7 +119,7 @@ class PostgresIntegrationTest(unittest.TestCase):
 
     def test_customer_update_delete_and_dependency_protection(self):
         url = database._postgres_url()
-        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        sslmode = database.resolve_sslmode(url)
         with psycopg.connect(
             url,
             sslmode=sslmode,
@@ -186,7 +188,7 @@ class PostgresIntegrationTest(unittest.TestCase):
 
     def test_invoice_update_archive_and_protections(self):
         url = database._postgres_url()
-        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        sslmode = database.resolve_sslmode(url)
         with psycopg.connect(
             url,
             sslmode=sslmode,
@@ -365,7 +367,7 @@ class PostgresIntegrationTest(unittest.TestCase):
 
     def test_invoice_line_diff_with_production_equivalent_role(self):
         url = database._postgres_url()
-        sslmode = "verify-full" if "sslmode=verify-full" in url.lower() else "require"
+        sslmode = database.resolve_sslmode(url)
         with psycopg.connect(
             url,
             sslmode=sslmode,
@@ -610,6 +612,43 @@ class PostgresIntegrationTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_supplier_purchase_payment_and_archive_persistence(self):
+        supplier_id = database.add_supplier({"name": f"Fournisseur fictif {uuid.uuid4().hex[:8]}"})
+        purchase_id = database.create_purchase(
+            {
+                "supplier_id": supplier_id,
+                "purchase_date": date(2095, 1, 10),
+                "invoice_reference": f"TEST-{uuid.uuid4().hex[:8]}",
+                "description": "Achat fictif d'intégration",
+                "subtotal": Decimal("100.00"),
+                "tax_total": Decimal("20.00"),
+                "total": Decimal("120.00"),
+                "payment_method": "Chèque",
+                "due_date": None,
+            }
+        )
+        payment_id = database.record_supplier_payment(
+            purchase_id, date(2095, 1, 11), Decimal("60.00"), "Chèque",
+            cheque_status="Émis",
+        )
+        self.assertEqual(database.get_purchase(purchase_id)["status"], "Non payé")
+        database.update_supplier_cheque_status(payment_id, "Débité")
+        self.assertEqual(database.get_purchase(purchase_id)["status"], "Partiellement payé")
+
+        with tempfile.TemporaryDirectory() as directory:
+            old_data_dir = database.DATA_DIR
+            database.DATA_DIR = Path(directory)
+            try:
+                file_id = database.save_archive_file(
+                    b"%PDF-1.4 integration", "preuve.pdf", "Facture fournisseur",
+                    purchase_id=purchase_id, mime_type="application/pdf",
+                )
+                _, content = database.read_archive_file(file_id)
+                self.assertEqual(content, b"%PDF-1.4 integration")
+                database.delete_archive_file(file_id)
+            finally:
+                database.DATA_DIR = old_data_dir
 
     def test_concurrent_numbering_is_unique(self):
         customer_id, _ = self.fake_customer()

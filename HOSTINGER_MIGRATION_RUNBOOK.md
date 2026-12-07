@@ -61,5 +61,6 @@
 ## 5. Restauration et Rollback
 
 - **Restauration** : arrêter `gestion-commerciale`, déchiffrer via `scripts/decrypt_backup.py --checksum ...`, restaurer dans une base temporaire de vérification si possible puis dans `chill_point`, ré-exécuter `provision_app_role.py` et `production_readiness.py`, redémarrer `gestion-commerciale`.
+- **Archives commerciales** : le service de sauvegarde produit aussi un fichier `chill-point-archives-*.tar.gz.enc` depuis le volume privé `chill-point-data`. Pour une restauration contrôlée, monter un répertoire vide et exécuter `scripts/backup_archives.py restore --input ... --storage-dir ... --passphrase-file /etc/chill-point/backup.passphrase`, vérifier les fichiers, puis recopier le contenu dans `/app/data/archives` avec l'application arrêtée.
 - **Rollback avant bascule DNS** : laisser Streamlit Cloud + Supabase actifs, corriger sur le VPS.
 - **Rollback après bascule DNS** : couper `gestion-commerciale`, dumper `postgres` du VPS (`pg_dump --schema=public --no-owner --no-acl`), réimporter/réconcilier sur Supabase si des écritures ont eu lieu, puis rebasculer le DNS vers Streamlit Cloud.

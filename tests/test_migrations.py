@@ -10,7 +10,7 @@ from scripts.migrate_postgres import migration_files
 class MigrationDefinitionTest(unittest.TestCase):
     def test_versions_are_contiguous_and_schema_is_non_destructive(self):
         files = migration_files()
-        self.assertEqual([version for version, _ in files], [1, 2, 3, 4])
+        self.assertEqual([version for version, _ in files], [1, 2, 3, 4, 5])
         sql = "\n".join(path.read_text(encoding="utf-8") for _, path in files).upper()
         for destructive in ("DROP TABLE", "TRUNCATE TABLE", "DELETE FROM"):
             self.assertNotIn(destructive, sql)
@@ -44,8 +44,19 @@ class MigrationDefinitionTest(unittest.TestCase):
         self.assertNotIn("ALL PRIVILEGES", sql)
         self.assertNotIn("GRANT DELETE ON ALL TABLES", sql)
 
+    def test_functional_evolution_migration_covers_documents_purchases_and_archives(self):
+        sql = migration_files()[4][1].read_text(encoding="utf-8").upper()
+        for expected in (
+            "PRICE_INPUT_MODE", "LINE_TYPE", "CREATE TABLE IF NOT EXISTS SUPPLIERS",
+            "CREATE TABLE IF NOT EXISTS PURCHASES", "CREATE TABLE IF NOT EXISTS SUPPLIER_PAYMENTS",
+            "CREATE TABLE IF NOT EXISTS BANK_STATEMENTS", "CREATE TABLE IF NOT EXISTS ARCHIVE_FILES",
+        ):
+            self.assertIn(expected, sql)
+        self.assertIn("GRANT SELECT, INSERT, UPDATE", sql)
+        self.assertIn("GRANT DELETE ON TABLE SUPPLIERS, ARCHIVE_FILES", sql)
+
     def test_readiness_check_tracks_current_schema_and_auth_privileges(self):
-        self.assertEqual(POSTGRES_SCHEMA_VERSION, 4)
+        self.assertEqual(POSTGRES_SCHEMA_VERSION, 5)
         root = Path(__file__).parent.parent
         source = (root / "scripts" / "production_readiness.py").read_text(encoding="utf-8")
         self.assertIn("version != POSTGRES_SCHEMA_VERSION", source)
@@ -60,6 +71,7 @@ class MigrationDefinitionTest(unittest.TestCase):
         self.assertIn("if any(existing_role)", provision_source)
         self.assertIn("ALTER ROLE {} WITH LOGIN PASSWORD {}", provision_source)
         self.assertIn("GRANT DELETE ON TABLE public.document_lines TO {}", provision_source)
+        self.assertIn('(\"suppliers\", \"archive_files\")', provision_source)
         self.assertIn(
             "REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.invoice_revisions FROM {}",
             provision_source,

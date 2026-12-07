@@ -97,6 +97,15 @@ def main() -> None:
             conn.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(role_identifier))
             conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {}").format(role_identifier))
             conn.execute(sql.SQL("GRANT DELETE ON TABLE public.document_lines TO {}").format(role_identifier))
+            for deletable_table in ("suppliers", "archive_files"):
+                if conn.execute(
+                    "SELECT to_regclass(%s) IS NOT NULL", (f"public.{deletable_table}",)
+                ).fetchone()[0]:
+                    conn.execute(
+                        sql.SQL("GRANT DELETE ON TABLE public.{} TO {}").format(
+                            sql.Identifier(deletable_table), role_identifier
+                        )
+                    )
             has_invoice_revisions = conn.execute(
                 "SELECT to_regclass('public.invoice_revisions') IS NOT NULL"
             ).fetchone()[0]

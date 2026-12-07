@@ -150,6 +150,7 @@ class WorkflowTest(unittest.TestCase):
             ],
             notes="Note modifiée",
             terms="Conditions modifiées",
+            change_reason="Correction commerciale",
         )
         updated = database.get_document(invoice_id)
         self.assertEqual(updated["id"], invoice_id)
@@ -202,6 +203,7 @@ class WorkflowTest(unittest.TestCase):
                 due_date=None,
                 currency="MAD",
                 lines=[{"description": "Modification refusée", "quantity": 1, "unit_price": 1}],
+                change_reason="Test de protection des paiements",
             )
         with self.assertRaises(database.InvoiceArchiveError):
             database.archive_invoice(paid_id)
@@ -210,15 +212,16 @@ class WorkflowTest(unittest.TestCase):
         database.update_document_status(next_id, "Envoyée")
         with self.assertRaises(ValueError):
             database.update_document_status(next_id, "Brouillon")
-        with self.assertRaises(database.InvoiceModificationError):
-            database.update_invoice(
-                next_id,
-                customer_id=second_customer,
-                issue_date=date(2026, 10, 5),
-                due_date=None,
-                currency="MAD",
-                lines=[{"description": "Modification refusée", "quantity": 1, "unit_price": 1}],
-            )
+        database.update_document(
+            next_id,
+            customer_id=second_customer,
+            issue_date=date(2026, 10, 5),
+            due_date=None,
+            currency="MAD",
+            lines=[{"description": "Modification autorisée", "quantity": 1, "unit_price": 1}],
+            change_reason="Correction après envoi",
+        )
+        self.assertEqual(database.get_document(next_id)["status"], "Envoyée")
         delivery_note_id, _ = database.convert_document(next_id, "BL")
         with self.assertRaises(database.InvoiceArchiveError):
             database.archive_invoice(next_id)

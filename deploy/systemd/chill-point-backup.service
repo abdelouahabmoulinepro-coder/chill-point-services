@@ -14,6 +14,11 @@ ExecStart=/opt/chill-point-services/.venv/bin/python /opt/chill-point-services/s
     --encrypt \
     --passphrase-file /etc/chill-point/backup.passphrase \
     --prune
+ExecStart=/opt/chill-point-services/.venv/bin/python /opt/chill-point-services/scripts/backup_archives.py \
+    backup \
+    --volume-name chill-point-data \
+    --output-dir /var/backups/chill-point \
+    --passphrase-file /etc/chill-point/backup.passphrase
 
 [Install]
 WantedBy=multi-user.target
