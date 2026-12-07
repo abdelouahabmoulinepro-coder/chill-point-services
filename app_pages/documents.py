@@ -126,7 +126,7 @@ if mode == "Créer un document":
         column_config={
             "item_id": None,
             "line_type": st.column_config.SelectboxColumn(
-                "Type (CLASSIC / FLAT / DESCRIPTION)", options=list(LINE_TYPES)
+                "Type", options=list(LINE_TYPES), format_func=lambda value: LINE_TYPES[value]
             ),
             "description": st.column_config.TextColumn("Description", required=True, width="large"),
             "quantity": st.column_config.NumberColumn("Quantité", min_value=0.0, step=1.0, format="%.2f"),
@@ -230,6 +230,7 @@ else:
         non_classic = line_frame["line_type"] != "CLASSIC"
         line_frame.loc[non_classic, ["quantity", "unit"]] = None
         line_frame.loc[descriptive, ["input_amount", "discount_rate", "vat_rate", "line_total"]] = None
+        line_frame["line_type"] = line_frame["line_type"].map(LINE_TYPES)
         line_frame.columns = ["Type", "Description", "Quantité", "Unité", f"Montant saisi {document.get('price_input_mode', 'HT')}", "Remise %", "TVA %", "Total TTC"]
         st.dataframe(line_frame, hide_index=True)
         if document["doc_type"] != "BL" or settings.get("show_prices_on_delivery_note"):
@@ -399,7 +400,7 @@ else:
                         "id": None,
                         "item_id": None,
                         "line_type": st.column_config.SelectboxColumn(
-                            "Type (CLASSIC / FLAT / DESCRIPTION)", options=list(LINE_TYPES)
+                            "Type", options=list(LINE_TYPES), format_func=lambda value: LINE_TYPES[value]
                         ),
                         "description": st.column_config.TextColumn(
                             "Description", required=True, width="large"
