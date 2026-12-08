@@ -73,7 +73,8 @@ except DatabaseError as error:
     LOGGER.error("Initialisation PostgreSQL en échec (%s): %s", type(error).__name__, error)
     st.error(
         "Le service de données est indisponible ou nécessite une migration. "
-        "Aucune base locale de remplacement n'a été utilisée.",
+        "Aucune base locale de remplacement n'a été utilisée.\n\n"
+        f"Code diagnostic : `{type(error).__name__}`",
         icon=":material/database_off:",
     )
     st.stop()
