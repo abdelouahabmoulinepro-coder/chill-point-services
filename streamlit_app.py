@@ -1,3 +1,5 @@
+import logging
+
 import streamlit as st
 
 from core.auth import logout_director, require_director_auth
@@ -5,6 +7,7 @@ from core.database import DatabaseError, get_settings, init_db
 
 
 DEFAULT_LOGO_PATH = "assets/logo-moderne-final.png"
+LOGGER = logging.getLogger(__name__)
 
 st.set_page_config(
     page_title="Chill Point Services",
@@ -66,7 +69,8 @@ st.html(
 
 try:
     init_db()
-except DatabaseError:
+except DatabaseError as error:
+    LOGGER.error("Initialisation PostgreSQL en échec (%s): %s", type(error).__name__, error)
     st.error(
         "Le service de données est indisponible ou nécessite une migration. "
         "Aucune base locale de remplacement n'a été utilisée.",
