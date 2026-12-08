@@ -97,5 +97,29 @@ Ne jamais restaurer un dump de développement sur la production.
 7. Choisir une URL distincte de l'ancienne application et déployer.
 8. Vérifier l'accueil, l'écran d'authentification et les pages en lecture seule.
 
-L'URI administrateur, les secrets de développement et la clé Supabase
-`service_role` ne doivent jamais être placés dans Streamlit.
+L'URI administrateur et les secrets de développement ne doivent jamais être placés dans
+Streamlit. Pour l'archivage privé, ajouter uniquement dans les Secrets serveur de l'application :
+
+```toml
+[storage]
+backend = "supabase"
+url = "https://PROJECT_REF.supabase.co"
+secret_key = "CLE_SERVEUR_SUPABASE"
+bucket = "chill-point-archives"
+```
+
+La clé serveur Storage ne doit jamais être commitée, affichée dans l'interface ou transmise au
+navigateur. Le bucket `chill-point-archives` doit rester privé. L'application vérifie ce point
+avant chaque première opération Storage et limite les objets à PDF/JPEG/PNG de 20 Mo maximum.
+Les téléchargements transitent par l'application après authentification du directeur ; aucune URL
+publique ni URL signée durable n'est générée.
+
+Avant la migration de schéma, vérifier la configuration et la persistance avec :
+
+```powershell
+.\.venv\Scripts\python.exe scripts\check_storage.py `
+  --secrets-file .streamlit\secrets.prod.toml
+```
+
+Le contrôle crée un petit objet temporaire, le relit puis le supprime. La migration 005 ne doit pas
+être appliquée si ce contrôle n'est pas concluant.

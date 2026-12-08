@@ -65,7 +65,9 @@ class MigrationDefinitionTest(unittest.TestCase):
         self.assertIn("args.require_empty_business_data", source)
 
         backup_source = (root / "scripts" / "backup_postgres.py").read_text(encoding="utf-8")
-        self.assertIn("str(POSTGRES_SCHEMA_VERSION)", backup_source)
+        self.assertIn("source_schema_version(config.url)", backup_source)
+        self.assertIn("str(expected_schema_version)", backup_source)
+        self.assertIn("version > POSTGRES_SCHEMA_VERSION", backup_source)
 
         provision_source = (root / "scripts" / "provision_app_role.py").read_text(encoding="utf-8")
         self.assertIn("if any(existing_role)", provision_source)

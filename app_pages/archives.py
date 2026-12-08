@@ -2,6 +2,8 @@ from datetime import date
 
 import streamlit as st
 
+from core.storage import ArchiveStorageError, ensure_storage_ready
+
 from core.database import (
     create_bank_statement,
     delete_archive_file,
@@ -13,6 +15,11 @@ from core.database import (
 
 
 st.caption("Archive privée des justificatifs commerciaux et relevés bancaires.")
+try:
+    ensure_storage_ready()
+except ArchiveStorageError as error:
+    st.error(str(error), icon=":material/cloud_off:")
+    st.stop()
 
 with st.expander("Archiver un relevé bancaire"):
     bank = st.text_input("Banque")

@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import psycopg
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
@@ -119,7 +121,19 @@ def wait_for_final_postgres(container: str, password: str) -> None:
     raise RuntimeError("Le serveur PostgreSQL final du conteneur n'est pas devenu disponible.")
 
 
-def verify_restore(dump_path: Path) -> None:
+def source_schema_version(url: str) -> int:
+    with psycopg.connect(url, sslmode=resolve_sslmode(url), connect_timeout=8) as conn:
+        row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+    version = int(row[0])
+    if version <= 0 or version > POSTGRES_SCHEMA_VERSION:
+        raise RuntimeError("Version du schéma source invalide pour la sauvegarde.")
+    return version
+
+
+def verify_restore(
+    dump_path: Path,
+    expected_schema_version: int = POSTGRES_SCHEMA_VERSION,
+) -> None:
     container = f"cps-restore-{uuid.uuid4().hex[:10]}"
     password = secrets.token_urlsafe(24)
     mount = f"{dump_path.parent.resolve()}:/backup:ro"
@@ -148,7 +162,7 @@ def verify_restore(dump_path: Path) -> None:
             "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "restore_test", "-Atc",
             "SELECT COALESCE(MAX(version),0) FROM schema_migrations;",
         ])
-        if result.stdout.strip() != str(POSTGRES_SCHEMA_VERSION):
+        if result.stdout.strip() != str(expected_schema_version):
             raise RuntimeError("La restauration ne contient pas la version de schéma attendue.")
     finally:
         subprocess.run(
@@ -298,11 +312,12 @@ def main() -> None:
     parser.add_argument("--rsync-target", default=os.environ.get("BACKUP_RSYNC_TARGET", ""))
     args = parser.parse_args()
     config = load_database_config(args.secrets_file)
+    expected_schema_version = source_schema_version(config.url)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dump_path = args.output_dir / f"chill-point-postgres-{timestamp}.dump"
     create_dump(config.url, dump_path, docker_network=args.docker_network.strip())
     if args.verify_restore:
-        verify_restore(dump_path)
+        verify_restore(dump_path, expected_schema_version)
     final_path = dump_path
     if args.encrypt:
         passphrase = (

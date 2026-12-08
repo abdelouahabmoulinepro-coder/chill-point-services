@@ -29,6 +29,12 @@ except ImportError:  # SQLite remains usable without the optional PostgreSQL dri
     PoolTimeout = Exception
 
 from core.formatting import DOCUMENT_PATTERNS, STATUS_OPTIONS
+from core.storage import (
+    ArchiveStorageError,
+    delete_archive_bytes,
+    get_archive_bytes,
+    put_archive_bytes,
+)
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -2002,11 +2008,8 @@ def save_archive_file(
     if sum(value is not None for value in parents) != 1:
         raise ValueError("Le justificatif doit être rattaché à une seule opération.")
     stored_name = f"{uuid.uuid4().hex}{suffix}"
-    target = archive_storage_dir() / stored_name
-    temporary = target.with_suffix(target.suffix + ".tmp")
-    temporary.write_bytes(content)
-    temporary.replace(target)
     detected_mime = mime_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    put_archive_bytes(archive_storage_dir(), stored_name, content, detected_mime)
     try:
         with connection() as conn:
             return _insert_id(
@@ -2030,7 +2033,10 @@ def save_archive_file(
                 ),
             )
     except Exception:
-        target.unlink(missing_ok=True)
+        try:
+            delete_archive_bytes(archive_storage_dir(), stored_name)
+        except ArchiveStorageError:
+            pass
         raise
 
 
@@ -2086,20 +2092,24 @@ def read_archive_file(file_id: int) -> tuple[dict[str, Any], bytes]:
     if not rows:
         raise ValueError("Archive introuvable.")
     metadata = rows[0]
-    root = archive_storage_dir()
-    path = (root / str(metadata["stored_name"])).resolve()
-    if path.parent != root or not path.is_file():
-        raise ValueError("Le fichier archivé est indisponible.")
-    return metadata, path.read_bytes()
+    try:
+        return metadata, get_archive_bytes(archive_storage_dir(), str(metadata["stored_name"]))
+    except ArchiveStorageError as error:
+        raise ValueError(str(error)) from error
 
 
 def delete_archive_file(file_id: int) -> None:
-    rows = _rows("SELECT stored_name FROM archive_files WHERE id = ?", (file_id,))
-    if not rows:
-        raise ValueError("Archive introuvable.")
     with connection() as conn:
+        row = conn.execute(
+            "SELECT stored_name FROM archive_files WHERE id = ?", (file_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("Archive introuvable.")
         conn.execute("DELETE FROM archive_files WHERE id = ?", (file_id,))
-    (archive_storage_dir() / str(rows[0]["stored_name"])).unlink(missing_ok=True)
+        try:
+            delete_archive_bytes(archive_storage_dir(), str(row["stored_name"]))
+        except ArchiveStorageError as error:
+            raise ValueError(str(error)) from error
 
 
 def create_bank_statement(
